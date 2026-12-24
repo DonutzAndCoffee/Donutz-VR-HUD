@@ -68,6 +68,12 @@ namespace Donutz_VR_HUD.Shared
         /// <summary>Client -> server: current vertical acceleration (heave) in G.</summary>
         SetMotionTelemetry = 11,
 
+        /// <summary>Client -> server: panel GUID heartbeat; hide this transient panel after one second without a heartbeat.</summary>
+        TransientPanelHeartbeat = 12,
+
+        /// <summary>Client -> server: request latest frame timing snapshot.</summary>
+        RequestFrameTiming = 13,
+
         /// <summary>
         /// Server -> client: a VR controller grab ended, reporting the
         /// panel's final position/rotation so the app can update its
@@ -90,6 +96,9 @@ namespace Donutz_VR_HUD.Shared
         /// edit mode. See NativeLayer/ControllerInput.cpp.
         /// </summary>
         ControllerGrabStarted = 102,
+
+        /// <summary>Server -> client: two float32 values, submission interval and HUD layer elapsed time in milliseconds; zero interval means unavailable.</summary>
+        FrameTiming = 103,
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

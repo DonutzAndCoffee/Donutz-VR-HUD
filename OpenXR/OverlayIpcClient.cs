@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System.Diagnostics;
+using System.IO;
 using System.IO.Pipes;
 using Donutz_VR_HUD.Shared;
 
@@ -90,6 +91,22 @@ namespace Donutz_VR_HUD.OpenXR
         private readonly object _writeLock = new();
         private Task? _readLoopTask;
         private CancellationTokenSource? _readCts;
+        private readonly object _timingLock = new();
+        private (float IntervalMs, float LayerMs, long Timestamp) _frameTiming;
+
+        internal (float IntervalMs, float LayerMs)? LatestFrameTiming
+        {
+            get
+            {
+                lock (_timingLock)
+                {
+                    return IsConnected && _frameTiming.Timestamp != 0 && Stopwatch.GetElapsedTime(_frameTiming.Timestamp) < TimeSpan.FromSeconds(2)
+                        ? (_frameTiming.IntervalMs, _frameTiming.LayerMs) : null;
+                }
+            }
+        }
+
+        internal void RequestFrameTiming() => Send(OverlayIpcMessageType.RequestFrameTiming, Array.Empty<byte>());
 
         /// <summary>
         /// Raised when the native layer reports the final transform of a
@@ -266,6 +283,19 @@ namespace Donutz_VR_HUD.OpenXR
                         ControllerGrabStarted?.Invoke(message.PanelId);
                     }
                     break;
+                case OverlayIpcMessageType.FrameTiming:
+                    if (payload.Length == 8)
+                    {
+                        var interval = BitConverter.ToSingle(payload, 0);
+                        var layer = BitConverter.ToSingle(payload, 4);
+                        lock (_timingLock)
+                        {
+                            _frameTiming = float.IsFinite(interval) && interval > 0 && float.IsFinite(layer) && layer >= 0
+                                ? (interval, layer, Stopwatch.GetTimestamp()) : default;
+                        }
+                    }
+                    else AppendAppLogEntry($"Invalid frame timing response length: {payload.Length}.");
+                    break;
             }
         }
 
@@ -328,6 +358,12 @@ namespace Donutz_VR_HUD.OpenXR
         {
             var message = new RemovePanelMessage { PanelId = panelId };
             Send(OverlayIpcMessageType.RemovePanel, StructToBytes(message));
+        }
+
+        public void TransientPanelHeartbeat(Guid panelId)
+        {
+            var message = new RemovePanelMessage { PanelId = panelId };
+            Send(OverlayIpcMessageType.TransientPanelHeartbeat, StructToBytes(message));
         }
 
         public void Recenter()

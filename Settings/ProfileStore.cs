@@ -33,17 +33,19 @@ namespace Donutz_VR_HUD.Settings
             }
         }
 
-        public static void Save(List<Profile> profiles)
+        public static bool Save(List<Profile> profiles)
         {
             try
             {
                 Directory.CreateDirectory(SettingsDirectory);
                 var json = JsonSerializer.Serialize(profiles, JsonOptions);
                 File.WriteAllText(ProfilesFilePath, json);
+                return true;
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
             {
-                // Best-effort: failing to persist profiles should not crash the app.
+                Donutz_VR_HUD.OpenXR.OverlayIpcClient.AppendAppLogEntry($"Could not save profiles: {ex}");
+                return false;
             }
         }
     }

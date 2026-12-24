@@ -60,8 +60,11 @@ namespace Donutz_VR_HUD
         private readonly PanelNudgeController _panelNudgeController = new();
         private readonly DispatcherTimer _nativeLogTimer = new() { Interval = TimeSpan.FromSeconds(1) };
         private readonly DispatcherTimer _autoProfileTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+        private readonly DispatcherTimer _cockpitTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+        private readonly IRacingCockpitMonitor _cockpitMonitor = new();
         private long _nativeLogLastLength = -1;
         private OverlayIpcClient? _ipcClient;
+        internal OverlayIpcClient? FrameTimingClient => _ipcClient;
         private SimHubLedReceiver? _ledReceiver;
         private readonly object _ledForwardLock = new();
         private readonly DispatcherTimer _ledStatusTimer = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -72,6 +75,8 @@ namespace Donutz_VR_HUD
         private bool _autoLoadProfiles;
         private bool _autoSaveProfileOnSimExit;
         private bool _wasSimRunning;
+        private bool _autoProfileTickRunning;
+        private ProfileIdentity? _activeCarIdentity;
         private bool _closeToTray;
         private bool _isExiting;
         private readonly CancellationTokenSource _updateCheckCancellation = new();
@@ -122,6 +127,19 @@ namespace Donutz_VR_HUD
         private Sources.PanelHighlightSource? _editModeHighlightSource;
 
         public ObservableCollection<OverlayPanel> Panels { get; } = new();
+
+        private int RegularPanelCount => Panels.Count(p => !p.IsFixed);
+
+        private static OverlayPanel CreateFixedHelmetPanel(PanelSettings? settings = null)
+        {
+            var panel = settings?.ToPanel() ?? new OverlayPanel();
+            panel.IsFixed = true;
+            panel.Name = "Helm";
+            panel.SourceType = PanelSourceType.Visor;
+            panel.HeadLocked = true;
+            panel.IsLocked = true;
+            return panel;
+        }
         public ObservableCollection<HelmetPreset> HelmetLibrary { get; } = new(HelmetStore.Load());
         public ObservableCollection<CapturableWindow> AvailableWindows { get; } = new();
         public ObservableCollection<SimHubClient.SimHubDashboard> SimHubDashboards { get; } = new(SimHubClient.GetLocalDashboards());
@@ -201,9 +219,15 @@ namespace Donutz_VR_HUD
             _autoProfileTimer.Tick += async (_, _) => await AutoProfileTimer_TickAsync();
             _autoProfileTimer.Start();
 
+            _cockpitTimer.Tick += (_, _) => RefreshCockpitVisibility();
+            _cockpitTimer.Start();
+            _spotterTimer.Tick += (_, _) => RefreshSpotter();
+            _spotterTimer.Start();
+
             _editModeTimer.Tick += (_, _) => EditModeTimer_Tick();
             PreviewKeyDown += MainWindow_PreviewKeyDown;
             PreviewKeyUp += MainWindow_PreviewKeyUp;
+            ShowTrayIcon();
         }
 
         /// <summary>
@@ -464,14 +488,27 @@ namespace Donutz_VR_HUD
             {
                 var settings = SettingsStore.Load();
                 _simHubDirectory = settings.SimHubDirectory;
+                LoadSpotterSettings(settings);
+
+                var helmetSettings = settings.Panels.FirstOrDefault(p => p.SourceType == PanelSourceType.Visor);
+                var helmetPanel = CreateFixedHelmetPanel(helmetSettings);
+                helmetPanel.PropertyChanged += Panel_PropertyChanged;
+                Panels.Add(helmetPanel);
+                PushTransform(helmetPanel);
 
                 if (settings.Panels.Count == 0)
                 {
-                    AddPanelButton_Click(this, new RoutedEventArgs());
+                    var panel = new OverlayPanel { Name = "Panel 1" };
+                    panel.PositionX = FindAvailablePanelPositionX(panel);
+                    panel.PropertyChanged += Panel_PropertyChanged;
+                    Panels.Add(panel);
+                    PushTransform(panel);
                 }
                 else
                 {
-                    foreach (var panelSettings in OneVisorOnly(settings.Panels).Take(MaxPanels))
+                    foreach (var panelSettings in settings.Panels
+                        .Where(p => p.SourceType != PanelSourceType.Visor)
+                        .Take(MaxPanels))
                     {
                         var panel = panelSettings.ToPanel();
                         panel.PropertyChanged += Panel_PropertyChanged;
@@ -608,7 +645,11 @@ namespace Donutz_VR_HUD
                 AutoLoadProfiles = _autoLoadProfiles,
                 AutoSaveProfileOnSimExit = _autoSaveProfileOnSimExit,
                 CloseToTray = _closeToTray,
-                SimHubDirectory = _simHubDirectory
+                SimHubDirectory = _simHubDirectory,
+                SpotterEnabled = SpotterEnabledCheckBox.IsChecked == true,
+                SpotterColor = _spotterColor,
+                SpotterOpacity = SpotterOpacitySlider.Value,
+                SpotterWidth = SpotterWidthSlider.Value
             };
 
             settings.ResetBindings = _resetButtonBinding.Bindings
@@ -778,9 +819,11 @@ namespace Donutz_VR_HUD
             var profile = BuildProfileFromCurrentState(name.Trim());
             EnforceSingleDefaultProfile(profile);
             Profiles.Add(profile);
-            ProfileStore.Save(Profiles.ToList());
+            var saved = ProfileStore.Save(Profiles.ToList());
             ProfilesComboBox.SelectedItem = profile;
-            ProfileStatusText.Text = $"Profil \"{profile.Name}\" gespeichert.";
+            ProfileStatusText.Text = saved
+                ? $"Profile \"{profile.Name}\" saved."
+                : "Could not save profiles. Check the application log.";
         }
 
         /// <summary>
@@ -849,9 +892,11 @@ namespace Donutz_VR_HUD
             EnforceSingleDefaultProfile(updated);
             var index = Profiles.IndexOf(selected);
             Profiles[index] = updated;
-            ProfileStore.Save(Profiles.ToList());
+            var saved = ProfileStore.Save(Profiles.ToList());
             ProfilesComboBox.SelectedItem = updated;
-            ProfileStatusText.Text = $"Profile \"{updated.Name}\" updated.";
+            ProfileStatusText.Text = saved
+                ? $"Profile \"{updated.Name}\" updated."
+                : "Could not save profiles. Check the application log.";
         }
 
         private void DeleteProfileButton_Click(object sender, RoutedEventArgs e)
@@ -863,12 +908,14 @@ namespace Donutz_VR_HUD
             }
 
             Profiles.Remove(selected);
-            ProfileStore.Save(Profiles.ToList());
+            var saved = ProfileStore.Save(Profiles.ToList());
             if (_lastAutoLoadedProfileId == selected.Id)
             {
                 _lastAutoLoadedProfileId = null;
             }
-            ProfileStatusText.Text = $"Profile \"{selected.Name}\" deleted.";
+            ProfileStatusText.Text = saved
+                ? $"Profile \"{selected.Name}\" deleted."
+                : "Could not save profiles. Check the application log.";
         }
 
         private async void LoadProfileButton_Click(object sender, RoutedEventArgs e)
@@ -946,71 +993,41 @@ namespace Donutz_VR_HUD
             SaveSettings();
         }
 
-        /// <summary>
-        /// Saves the current panel configuration back into the profile
-        /// that matches the currently configured car (preferring the one
-        /// most recently auto-/manually loaded), mirroring what the
-        /// "Aktualisieren" button does. Used to automatically persist
-        /// tweaks made while a simulation was running once it's detected
-        /// as no longer running, without requiring the user to remember to
-        /// click "Aktualisieren" themselves.
-        ///
-        /// If no existing profile is associated with the current car/game
-        /// (e.g. the very first time a given car is driven), a brand-new
-        /// profile is created and named after it instead of silently doing
-        /// nothing -- otherwise there would never be anything for a future
-        /// session to auto-load for that car.
-        /// </summary>
-        private void AutoSaveCurrentProfileForCar()
+        /// <summary>Saves a session snapshot only to the exact detected game and car.</summary>
+        private void AutoSaveCurrentProfileForCar(ProfileIdentity? identity)
         {
-            var currentCar = ProfileCarTextBox.Text?.Trim();
-            var currentGame = ProfileGameComboBox.Text?.Trim();
+            if (identity is null)
+            {
+                ProfileStatusText.Text = "Automatic profile save skipped: no game and car were detected by SimHub.";
+                OverlayIpcClient.AppendAppLogEntry("Automatic profile save skipped: no game and car were detected by SimHub.");
+                return;
+            }
 
-            // Match on game+car together, not car alone: the same car name
-            // can exist in several supported sims, so matching by car name
-            // only risks updating the wrong sim's profile.
-            var target = Profiles.FirstOrDefault(p => p.Id == _lastAutoLoadedProfileId)
-                ?? Profiles.FirstOrDefault(p =>
-                    !string.IsNullOrWhiteSpace(p.CarModel) &&
-                    string.Equals(p.CarModel, currentCar, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(p.GameProcessName ?? string.Empty, currentGame ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+            var target = identity.FindExactProfile(Profiles);
+            var snapshot = BuildProfileFromCurrentState(target?.Name ?? $"{identity.Game} - {identity.Car}", target?.Id);
+            snapshot.GameProcessName = target?.GameProcessName ?? identity.Game;
+            snapshot.CarModel = target?.CarModel ?? identity.Car;
+            snapshot.IsDefault = target?.IsDefault ?? false;
 
             if (target is not null)
             {
-                var updated = BuildProfileFromCurrentState(target.Name, target.Id);
-                EnforceSingleDefaultProfile(updated);
-                var index = Profiles.IndexOf(target);
-                Profiles[index] = updated;
-                ProfileStore.Save(Profiles.ToList());
-                if (ReferenceEquals(ProfilesComboBox.SelectedItem, target))
-                {
-                    ProfilesComboBox.SelectedItem = updated;
-                }
-
-                ProfileStatusText.Text = $"Profil \"{updated.Name}\" automatisch gespeichert (Sim beendet).";
-                return;
+                var wasSelected = ReferenceEquals(ProfilesComboBox.SelectedItem, target);
+                Profiles[Profiles.IndexOf(target)] = snapshot;
+                if (wasSelected)
+                    ProfilesComboBox.SelectedItem = snapshot;
             }
-
-            // No profile is associated with this car/game yet: create one
-            // automatically so the next session with the same car has
-            // something to auto-load, instead of silently dropping the
-            // tweaks made during this session. Both the game and the car
-            // must be known here -- creating a profile for just a car name
-            // would be ambiguous once multiple sims are in use.
-            if (string.IsNullOrWhiteSpace(currentCar) || string.IsNullOrWhiteSpace(currentGame))
+            else
             {
-                return;
+                Profiles.Add(snapshot);
             }
 
-            var newName = $"{currentGame} - {currentCar}";
-            var created = BuildProfileFromCurrentState(newName);
-            EnforceSingleDefaultProfile(created);
-            Profiles.Add(created);
-            ProfileStore.Save(Profiles.ToList());
-            ProfilesComboBox.SelectedItem = created;
-            _lastAutoLoadedProfileId = created.Id;
-
-            ProfileStatusText.Text = $"Neues Profil \"{created.Name}\" automatisch angelegt (Sim beendet).";
+            if (!ProfileStore.Save(Profiles.ToList()))
+            {
+                ProfileStatusText.Text = "Automatic profile save failed. Check the application log.";
+                return;
+            }
+            ProfileStatusText.Text = $"Profile \"{snapshot.Name}\" saved automatically for {identity.Game} / {identity.Car}.";
+            OverlayIpcClient.AppendAppLogEntry($"Automatically saved profile '{snapshot.Name}' for {identity.Game} / {identity.Car}.");
         }
 
         /// <summary>
@@ -1044,7 +1061,14 @@ namespace Donutz_VR_HUD
                 }
                 Panels.Clear();
 
-                foreach (var panelSettings in OneVisorOnly(profile.Panels).Take(MaxPanels))
+                var helmetSettings = profile.Panels.FirstOrDefault(p => p.SourceType == PanelSourceType.Visor);
+                var helmetPanel = CreateFixedHelmetPanel(helmetSettings);
+                helmetPanel.PropertyChanged += Panel_PropertyChanged;
+                Panels.Add(helmetPanel);
+
+                foreach (var panelSettings in profile.Panels
+                    .Where(p => p.SourceType != PanelSourceType.Visor)
+                    .Take(MaxPanels))
                 {
                     var panel = panelSettings.ToPanel();
                     panel.PropertyChanged += Panel_PropertyChanged;
@@ -1099,6 +1123,22 @@ namespace Donutz_VR_HUD
         /// catch-all fallback.
         /// </summary>
         private async Task AutoProfileTimer_TickAsync()
+        {
+            if (_autoProfileTickRunning || _isApplyingProfile)
+                return;
+
+            _autoProfileTickRunning = true;
+            try
+            {
+                await UpdateAutomaticProfileAsync();
+            }
+            finally
+            {
+                _autoProfileTickRunning = false;
+            }
+        }
+
+        private async Task UpdateAutomaticProfileAsync()
         {
             RefreshRunningProcessNames();
 
@@ -1161,6 +1201,25 @@ namespace Donutz_VR_HUD
                 isSimRunning = detectedProcessName is not null;
             }
 
+            // An unavailable SimHub response is not evidence that the game exited.
+            if (liveState is null && _wasSimRunning && !isSimRunning)
+            {
+                ProfileStatusText.Text = "SimHub is unreachable; waiting before saving the active car profile.";
+                return;
+            }
+
+            var detectedIdentity = liveState is { GameRunning: true }
+                ? ProfileIdentity.FromDetection(liveState.GameName, liveState.CarModel)
+                : null;
+            if (detectedIdentity is not null)
+            {
+                if (_activeCarIdentity is not null && !_activeCarIdentity.Matches(detectedIdentity) && _autoSaveProfileOnSimExit)
+                    AutoSaveCurrentProfileForCar(_activeCarIdentity);
+                _activeCarIdentity = detectedIdentity;
+                ProfileGameComboBox.Text = detectedIdentity.Game;
+                ProfileCarTextBox.Text = detectedIdentity.Car;
+            }
+
             // Detect a new game session starting (wasn't running on the
             // previous tick, is now) and log it alongside the native layer's
             // log so the exact detection time can be correlated with when
@@ -1193,13 +1252,16 @@ namespace Donutz_VR_HUD
             // current panel configuration back into the profile for the car
             // that was active, so any tweaks made during the session aren't
             // lost.
-            if (_autoSaveProfileOnSimExit && _wasSimRunning && !isSimRunning && !_isApplyingProfile)
+            if (_wasSimRunning && !isSimRunning)
             {
-                AutoSaveCurrentProfileForCar();
+                if (_autoSaveProfileOnSimExit)
+                    AutoSaveCurrentProfileForCar(_activeCarIdentity);
+                _activeCarIdentity = null;
             }
             _wasSimRunning = isSimRunning;
 
-            if (!_autoLoadProfiles || Profiles.Count == 0)
+            if (!isSimRunning || !_autoLoadProfiles || Profiles.Count == 0 ||
+                (_activeCarIdentity is not null && detectedIdentity is null))
             {
                 return;
             }
@@ -1217,9 +1279,9 @@ namespace Donutz_VR_HUD
             // reader, independent of the exact process name) and the active
             // car; falling back to the local process-name match if SimHub
             // isn't reachable or hasn't detected a game.
-            var simHubState = await SimHubClient.TryGetGameStateAsync();
+            var simHubState = liveState;
 
-            var currentCar = string.IsNullOrWhiteSpace(simHubState?.CarModel) ? null : simHubState.CarModel;
+            var currentCar = simHubState is { GameRunning: true } && !string.IsNullOrWhiteSpace(simHubState.CarModel) ? simHubState.CarModel : null;
 
             string? runningGame = runningProcessGame;
             if (simHubState is { GameRunning: true } && !string.IsNullOrWhiteSpace(simHubState.GameName))
@@ -1244,12 +1306,13 @@ namespace Donutz_VR_HUD
             // specific (longest) CarModel wins instead of whichever happens
             // to come first in the list, so switching between similar car
             // variants reliably picks the matching profile.
-            Profile? match = null;
-            if (runningGame is not null && !string.IsNullOrWhiteSpace(currentCar))
+            var identity = ProfileIdentity.FromDetection(simHubState is { GameRunning: true } ? simHubState.GameName : runningGame, currentCar);
+            Profile? match = identity?.FindExactProfile(Profiles);
+            if (match is null && runningGame is not null && !string.IsNullOrWhiteSpace(currentCar))
             {
                 match = Profiles
                     .Where(p =>
-                        string.Equals(p.GameProcessName, runningGame, StringComparison.OrdinalIgnoreCase) &&
+                        ProfileIdentity.GamesMatch(p.GameProcessName, runningGame) &&
                         !string.IsNullOrWhiteSpace(p.CarModel) &&
                         currentCar.Contains(p.CarModel!, StringComparison.OrdinalIgnoreCase))
                     .OrderByDescending(p => p.CarModel!.Length)
@@ -1285,19 +1348,26 @@ namespace Donutz_VR_HUD
             }
 
             await ApplyProfileAsync(match, isAutomatic: true);
+            if (detectedIdentity is not null)
+            {
+                ProfileGameComboBox.Text = detectedIdentity.Game;
+                ProfileCarTextBox.Text = detectedIdentity.Car;
+            }
         }
 
         private void AddPanelButton_Click(object sender, RoutedEventArgs e)
         {
-            if (Panels.Count >= MaxPanels)
+            if (RegularPanelCount >= MaxPanels)
             {
                 StatusText.Text = $"A maximum of {MaxPanels} panels is possible.";
                 return;
             }
 
-            var panel = new OverlayPanel { Name = $"Panel {Panels.Count + 1}" };
+            var panel = new OverlayPanel { Name = $"Panel {RegularPanelCount + 1}" };
+            panel.PositionX = FindAvailablePanelPositionX(panel);
             panel.PropertyChanged += Panel_PropertyChanged;
             Panels.Add(panel);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(PanelListScrollViewer.ScrollToEnd));
             PushTransform(panel);
             if (_ipcClient is not null)
             {
@@ -1306,9 +1376,36 @@ namespace Donutz_VR_HUD
             SaveSettings();
         }
 
+        private float FindAvailablePanelPositionX(OverlayPanel panel)
+        {
+            const float gap = 0.1f;
+            var step = panel.WidthMeters + gap;
+
+            bool Fits(float positionX) => Panels.All(existing =>
+                Math.Abs(positionX - existing.PositionX) >=
+                (panel.WidthMeters + existing.WidthMeters) * 0.5f + gap);
+
+            for (var offset = 0; offset <= MaxPanels; offset++)
+            {
+                var positionX = offset * step;
+                if (Fits(positionX))
+                {
+                    return positionX;
+                }
+
+                if (offset > 0 && Fits(-positionX))
+                {
+                    return -positionX;
+                }
+            }
+
+            var rightmostEdge = Panels.Max(existing => existing.PositionX + existing.WidthMeters * 0.5f);
+            return rightmostEdge + panel.WidthMeters * 0.5f + gap;
+        }
+
         private void RemovePanelButton_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not FrameworkElement { Tag: OverlayPanel panel })
+            if (sender is not FrameworkElement { Tag: OverlayPanel panel } || panel.IsFixed)
             {
                 return;
             }
@@ -1602,17 +1699,19 @@ namespace Donutz_VR_HUD
         /// <summary>Switches the active panel used by edit mode / controller fine-tuning, wrapping around the panel list.</summary>
         private void CycleActiveEditModePanel(int direction)
         {
-            if (Panels.Count == 0)
+            var regularPanels = Panels.Where(p => !p.IsFixed).ToList();
+            if (regularPanels.Count == 0)
             {
                 return;
             }
 
-            var currentIndex = ActiveNudgePanelComboBox.SelectedIndex;
+            var currentPanel = ActiveNudgePanelComboBox.SelectedItem as OverlayPanel;
+            var currentIndex = currentPanel is null ? -1 : regularPanels.IndexOf(currentPanel);
             var nextIndex = currentIndex < 0
                 ? 0
-                : (currentIndex + direction + Panels.Count) % Panels.Count;
+                : (currentIndex + direction + regularPanels.Count) % regularPanels.Count;
 
-            ActiveNudgePanelComboBox.SelectedIndex = nextIndex;
+            ActiveNudgePanelComboBox.SelectedItem = regularPanels[nextIndex];
             UpdateEditModeHud();
         }
 
@@ -2010,6 +2109,11 @@ namespace Donutz_VR_HUD
                 case nameof(OverlayPanel.RollDeg):
                 case nameof(OverlayPanel.WidthMeters):
                 case nameof(OverlayPanel.HeightMeters):
+                case nameof(OverlayPanel.OnlyShowInCar):
+                    RefreshCockpitVisibility();
+                    PushTransform(panel);
+                    SaveSettings();
+                    break;
                 case nameof(OverlayPanel.IsEnabled):
                 case nameof(OverlayPanel.HeadLocked):
                 case nameof(OverlayPanel.OpaqueBackground):
@@ -2038,6 +2142,7 @@ namespace Donutz_VR_HUD
                 case nameof(OverlayPanel.WindowHandle):
                 case nameof(OverlayPanel.Url):
                 case nameof(OverlayPanel.ImagePath):
+                case nameof(OverlayPanel.SystemShowFrameTiming):
                 case nameof(OverlayPanel.VisorColor):
                 case nameof(OverlayPanel.VisorOpacity):
                 case nameof(OverlayPanel.VisorEndColor):
@@ -2130,11 +2235,23 @@ namespace Donutz_VR_HUD
             }
         }
 
+        private void RefreshCockpitVisibility()
+        {
+            if (!Panels.Any(p => p.SourceType != PanelSourceType.Visor && p.OnlyShowInCar))
+            {
+                _cockpitMonitor.Reset();
+                return;
+            }
+            if (!_cockpitMonitor.Poll(OverlayIpcClient.AppendAppLogEntry)) return;
+            foreach (var panel in Panels.Where(p => p.SourceType != PanelSourceType.Visor && p.OnlyShowInCar))
+                PushTransform(panel);
+        }
+
         private void PushTransform(OverlayPanel panel)
         {
             _ipcClient?.SetPanelTransform(
                 panel.Id,
-                panel.IsEnabled,
+                panel.IsEnabled && (panel.SourceType == PanelSourceType.Visor || !panel.OnlyShowInCar || _cockpitMonitor.IsInCar),
                 panel.PositionX, panel.PositionY, panel.PositionZ,
                 panel.PitchDeg, panel.YawDeg, panel.RollDeg,
                 panel.WidthMeters,
@@ -2265,6 +2382,22 @@ namespace Donutz_VR_HUD
                 imageSource.Start(panel.ImagePath);
                 source = imageSource;
                 _panelSources[panel.Id] = source;
+                return;
+            }
+            else if (panel.SourceType == PanelSourceType.System)
+            {
+                var systemSource = new SystemOverlaySource(panel.SystemShowFrameTiming, () => _ipcClient);
+                systemSource.FrameArrived += (sharedHandleName, width, height) => _ipcClient?.UpdateFrame(panel.Id, sharedHandleName, width, height);
+                try
+                {
+                    systemSource.Start();
+                }
+                catch
+                {
+                    systemSource.Dispose();
+                    throw;
+                }
+                _panelSources[panel.Id] = systemSource;
                 return;
             }
             else if (panel.SourceType == PanelSourceType.Visor)
@@ -2580,24 +2713,27 @@ namespace Donutz_VR_HUD
         }
 
         /// <summary>
-        /// Writes the current panel configuration into the currently active
-        /// (last loaded) profile, keeping its name/game/car metadata.
+        /// Writes panel changes to the detected car's profile during a session,
+        /// or to the loaded profile when no simulation is running.
         /// </summary>
         private void SaveActiveProfilePanels()
         {
-            if (_isApplyingProfile || _lastAutoLoadedProfileId is null)
+            if (_isApplyingProfile)
             {
                 return;
             }
 
-            var target = Profiles.FirstOrDefault(p => p.Id == _lastAutoLoadedProfileId);
+            var target = _wasSimRunning
+                ? _activeCarIdentity?.FindExactProfile(Profiles)
+                : Profiles.FirstOrDefault(p => p.Id == _lastAutoLoadedProfileId);
             if (target is null)
             {
                 return;
             }
 
             target.Panels = Panels.Select(PanelSettings.FromPanel).ToList();
-            ProfileStore.Save(Profiles.ToList());
+            if (!ProfileStore.Save(Profiles.ToList()))
+                ProfileStatusText.Text = "Could not save panel changes to the profile. Check the application log.";
         }
 
         /// <summary>
@@ -2622,13 +2758,14 @@ namespace Donutz_VR_HUD
 
             if (action == NudgeAction.NextPanel || action == NudgeAction.PrevPanel)
             {
-                if (Panels.Count == 0)
+                var regularPanels = Panels.Where(p => !p.IsFixed).ToList();
+                if (regularPanels.Count == 0)
                 {
                     return;
                 }
 
                 var currentIndex = ActiveNudgePanelComboBox.SelectedItem is OverlayPanel current
-                    ? Panels.IndexOf(current)
+                    ? regularPanels.IndexOf(current)
                     : -1;
 
                 var delta = action == NudgeAction.NextPanel ? 1 : -1;
@@ -2636,12 +2773,12 @@ namespace Donutz_VR_HUD
                 // Skip locked panels while cycling, so the user doesn't
                 // accidentally land on (and then nudge) a panel they've
                 // explicitly locked to protect from edits.
-                for (var i = 0; i < Panels.Count; i++)
+                for (var i = 0; i < regularPanels.Count; i++)
                 {
-                    currentIndex = ((currentIndex + delta) % Panels.Count + Panels.Count) % Panels.Count;
-                    if (!Panels[currentIndex].IsLocked)
+                    currentIndex = ((currentIndex + delta) % regularPanels.Count + regularPanels.Count) % regularPanels.Count;
+                    if (!regularPanels[currentIndex].IsLocked)
                     {
-                        ActiveNudgePanelComboBox.SelectedIndex = currentIndex;
+                        ActiveNudgePanelComboBox.SelectedItem = regularPanels[currentIndex];
                         return;
                     }
                 }
@@ -2910,6 +3047,8 @@ namespace Donutz_VR_HUD
                 ipcClient.ControllerNudgeActionReceived += OnControllerNudgeActionReceived;
                 ipcClient.ControllerGrabStarted += OnControllerGrabStarted;
                 ipcClient.SetEditModeActive(_isEditModeActive);
+                RefreshCockpitVisibility();
+                RefreshSpotter();
 
                 for (var i = 0; i < Panels.Count; i++)
                 {
@@ -2922,7 +3061,7 @@ namespace Donutz_VR_HUD
                     StartEditModeVrHud();
                 }
 
-                StatusText.Text = string.Format(Localization.Instance["Overlay.Status.Connected"], Panels.Count);
+                StatusText.Text = string.Format(Localization.Instance["Overlay.Status.Connected"], RegularPanelCount);
                 SetOverlayStatus(OverlayStatus.Active);
                 return true;
             }
@@ -2938,6 +3077,7 @@ namespace Donutz_VR_HUD
 
         private void StopOverlay()
         {
+            StopSpotter();
             if (_isEditModeActive)
             {
                 StopEditModeVrHud();
@@ -3000,7 +3140,6 @@ namespace Donutz_VR_HUD
             {
                 e.Cancel = true;
                 Hide();
-                ShowTrayIcon();
                 return;
             }
 
@@ -3012,6 +3151,8 @@ namespace Donutz_VR_HUD
             _updateCheckCancellation.Cancel();
             _nativeLogTimer.Stop();
             _ledStatusTimer.Stop();
+            _cockpitTimer.Stop();
+            _spotterTimer.Stop();
             SaveSettings();
             StopOverlay();
             _ledReceiver?.Dispose();
@@ -3025,9 +3166,8 @@ namespace Donutz_VR_HUD
         }
 
         /// <summary>
-        /// Lazily creates (if needed) and shows the tray icon used while the
-        /// window is hidden due to "close to tray". Double-clicking it or
-        /// using its context menu's "Open" restores the window; "Exit"
+        /// Shows the tray icon while the application is running. Double-clicking
+        /// it or using its context menu's "Open" restores the window; "Exit"
         /// performs a real shutdown of the application.
         /// </summary>
         private void ShowTrayIcon()
@@ -3056,11 +3196,6 @@ namespace Donutz_VR_HUD
 
         private void RestoreFromTray()
         {
-            if (_trayIcon is not null)
-            {
-                _trayIcon.Visible = false;
-            }
-
             Show();
             WindowState = WindowState.Normal;
             Activate();

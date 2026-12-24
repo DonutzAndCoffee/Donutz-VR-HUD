@@ -5,8 +5,10 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Donutz_VR_HUD.Capture;
 using Donutz_VR_HUD.Models;
+using Donutz_VR_HUD.OpenXR;
 using Silk.NET.Core.Native;
 using Silk.NET.Direct3D11;
+using Silk.NET.DXGI;
 
 namespace Donutz_VR_HUD.Sources
 {
@@ -26,6 +28,7 @@ namespace Donutz_VR_HUD.Sources
         private ComPtr<ID3D11Device1> _device1;
         private ComPtr<ID3D11DeviceContext> _context;
         private ComPtr<ID3D11Texture2D> _sharedTexture;
+        private ComPtr<IDXGIKeyedMutex> _sharedMutex;
         private ComPtr<ID3D11Texture2D> _stagingTexture;
         private string? _handleName;
         private bool _disposed;
@@ -33,7 +36,7 @@ namespace Donutz_VR_HUD.Sources
 
         public Int32Rect ContentBounds { get; private set; }
 
-        public async Task StartAsync(OverlayPanel panel)
+        public async Task StartAsync(OverlayPanel panel, Func<OverlayIpcClient?>? client = null)
         {
             switch (panel.SourceType)
             {
@@ -65,6 +68,11 @@ namespace Donutz_VR_HUD.Sources
                     var image = new ImageOverlaySource();
                     Subscribe(image);
                     image.Start(panel.ImagePath);
+                    break;
+                case PanelSourceType.System:
+                    var system = new SystemOverlaySource(panel.SystemShowFrameTiming, client);
+                    Subscribe(system);
+                    system.Start();
                     break;
                 case PanelSourceType.WindowCapture:
                     if (panel.WindowHandle == 0)
@@ -107,8 +115,10 @@ namespace Donutz_VR_HUD.Sources
             if (_handleName != frame.HandleName)
             {
                 if (_stagingTexture.Handle is not null) _stagingTexture.Dispose();
+                if (_sharedMutex.Handle is not null) _sharedMutex.Dispose();
                 if (_sharedTexture.Handle is not null) _sharedTexture.Dispose();
                 _stagingTexture = default;
+                _sharedMutex = default;
                 _sharedTexture = default;
                 var iid = ID3D11Texture2D.Guid;
                 fixed (char* name = frame.HandleName)
@@ -118,6 +128,10 @@ namespace Donutz_VR_HUD.Sources
                 }
                 Texture2DDesc description;
                 _sharedTexture.GetDesc(&description);
+                if ((description.MiscFlags & 0x100u) != 0)
+                {
+                    _sharedMutex = _sharedTexture.QueryInterface<IDXGIKeyedMutex>();
+                }
                 description.Usage = Usage.Staging;
                 description.BindFlags = 0;
                 description.CPUAccessFlags = (uint)CpuAccessFlag.Read;
@@ -127,7 +141,26 @@ namespace Donutz_VR_HUD.Sources
             }
 
             var staging = new ComPtr<ID3D11Resource>((ID3D11Resource*)_stagingTexture.Handle);
-            _context.CopyResource(staging, new ComPtr<ID3D11Resource>((ID3D11Resource*)_sharedTexture.Handle));
+            if (_sharedMutex.Handle is not null)
+            {
+                const int waitTimeout = 258;
+                var result = _sharedMutex.AcquireSync(0, 0);
+                if (result == waitTimeout) return null;
+                if (result != 0) throw new InvalidOperationException($"Preview texture mutex acquire failed: 0x{result:X8}.");
+                try
+                {
+                    _context.CopyResource(staging, new ComPtr<ID3D11Resource>((ID3D11Resource*)_sharedTexture.Handle));
+                }
+                finally
+                {
+                    _sharedMutex.ReleaseSync(0).ThrowOnError();
+                    _context.Flush();
+                }
+            }
+            else
+            {
+                _context.CopyResource(staging, new ComPtr<ID3D11Resource>((ID3D11Resource*)_sharedTexture.Handle));
+            }
             MappedSubresource mapped;
             _context.Map(staging, 0, Map.Read, 0, &mapped).ThrowOnError();
             try
@@ -180,6 +213,7 @@ namespace Donutz_VR_HUD.Sources
                 _source = null;
             }
             if (_stagingTexture.Handle is not null) _stagingTexture.Dispose();
+            if (_sharedMutex.Handle is not null) _sharedMutex.Dispose();
             if (_sharedTexture.Handle is not null) _sharedTexture.Dispose();
             if (_device1.Handle is not null) _device1.Dispose();
             if (_context.Handle is not null) _context.Dispose();

@@ -7,7 +7,9 @@ namespace Donutz_VR_HUD.Settings
     {
         public string Name { get; set; } = "Panel";
         public bool IsEnabled { get; set; } = true;
+        public bool OnlyShowInCar { get; set; }
         public PanelSourceType SourceType { get; set; } = PanelSourceType.WebDashboard;
+        public bool SystemShowFrameTiming { get; set; }
         public long WindowHandle { get; set; }
         public string WindowTitle { get; set; } = string.Empty;
         public string Url { get; set; } = string.Empty;
@@ -170,7 +172,9 @@ namespace Donutz_VR_HUD.Settings
             HousingLedRightReverse = panel.HousingLedRightReverse,
             Name = panel.Name,
             IsEnabled = panel.IsEnabled,
+            OnlyShowInCar = panel.OnlyShowInCar,
             SourceType = panel.SourceType,
+            SystemShowFrameTiming = panel.SystemShowFrameTiming,
             WindowHandle = panel.WindowHandle.ToInt64(),
             WindowTitle = panel.WindowTitle,
             Url = panel.Url,
@@ -193,7 +197,9 @@ namespace Donutz_VR_HUD.Settings
             {
                 Name = Name,
                 IsEnabled = IsEnabled,
+                OnlyShowInCar = OnlyShowInCar,
                 SourceType = SourceType,
+                SystemShowFrameTiming = SystemShowFrameTiming,
                 WindowHandle = new IntPtr(WindowHandle),
                 WindowTitle = WindowTitle,
                 Url = Url,
@@ -335,10 +341,9 @@ namespace Donutz_VR_HUD.Settings
 
         /// <summary>
         /// If true, the app automatically saves the current panel
-        /// configuration back into the profile for the active car as soon
-        /// as the simulation is detected as no longer running (i.e. the
-        /// user quit/closed it), so manual clicking of "Aktualisieren" is
-        /// not required.
+        /// configuration for the detected game and car when changing cars
+        /// or when the simulation is detected as no longer running, so manual
+        /// updating is not required.
         /// </summary>
         public bool AutoSaveProfileOnSimExit { get; set; }
 
@@ -351,6 +356,11 @@ namespace Donutz_VR_HUD.Settings
 
         /// <summary>Optional manually selected SimHub installation folder.</summary>
         public string? SimHubDirectory { get; set; }
+
+        public bool SpotterEnabled { get; set; }
+        public string SpotterColor { get; set; } = "#FFAA33";
+        public double SpotterOpacity { get; set; } = 0.35;
+        public double SpotterWidth { get; set; } = 0.55;
 
         /// <summary>
         /// Legacy UI language setting ("de" or "en") kept only for backward

@@ -9,7 +9,8 @@ namespace Donutz_VR_HUD.Models
         WebDashboard,
         TestPattern,
         Image,
-        Visor
+        Visor,
+        System
     }
 
     /// <summary>
@@ -35,14 +36,27 @@ namespace Donutz_VR_HUD.Models
 
         public Guid Id { get; } = Guid.NewGuid();
 
+        private bool _isFixed;
+        public bool IsFixed
+        {
+            get => _isFixed;
+            set => Set(ref _isFixed, value);
+        }
+
         private string _name = "Panel";
         public string Name { get => _name; set => Set(ref _name, value); }
 
         private bool _isEnabled = true;
         public bool IsEnabled { get => _isEnabled; set => Set(ref _isEnabled, value); }
 
+        private bool _onlyShowInCar;
+        public bool OnlyShowInCar { get => _onlyShowInCar; set => Set(ref _onlyShowInCar, value); }
+
         private PanelSourceType _sourceType = PanelSourceType.WebDashboard;
         public PanelSourceType SourceType { get => _sourceType; set => Set(ref _sourceType, value); }
+
+        private bool _systemShowFrameTiming;
+        public bool SystemShowFrameTiming { get => _systemShowFrameTiming; set => Set(ref _systemShowFrameTiming, value); }
 
         /// <summary>Handle of the desktop window to capture (SourceType == WindowCapture).</summary>
         private IntPtr _windowHandle;

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <map>
@@ -61,7 +62,69 @@ namespace
         int32_t height = 0;
         int64_t format = 0;
         std::vector<ID3D11Texture2D*> images;
+
+        // Content tracking for panels fed from a shared texture (see
+        // UpdatePanelTexture). The shared texture stays open instead of being
+        // reopened by name every frame, and the swapchain is only acquired,
+        // written and released when the panel has new content; otherwise the
+        // compositor keeps showing the most recently released image.
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedTexture;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sharedMutex;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> contentSnapshot;
+        bool contentSnapshotUnavailable = false;
+        bool hasContentSnapshot = false;
+        std::wstring sharedName;
+        bool hasContent = false;
+        uint64_t copiedSequence = 0;
+        // Remaining consecutive frames in which the content is copied. A new
+        // frame is written into every image of the swapchain, one image per
+        // VR frame, so no image is left holding content from long ago. This
+        // also re-reads the shared texture on the following frames. Sources
+        // without a keyed mutex may still publish asynchronously across devices.
+        uint32_t pendingCopies = 0;
+        // Frames until one more pass over all images, for a source whose
+        // write landed even later (matters for sources that only ever send a
+        // single frame).
+        uint32_t lateRefreshInFrames = 0;
+        // Frames until opening a shared texture that failed to open is retried.
+        uint32_t retryInFrames = 0;
+        uint64_t lastDrawnFrame = 0;
     };
+
+    constexpr uint32_t kLateRefreshFrames = 90;
+    constexpr uint32_t kSharedTextureRetryFrames = 45;
+
+    // Layer cost summary written to the log every few seconds.
+    struct PerfWindow
+    {
+        int64_t startTicks = 0;
+        int64_t overheadTicks = 0;
+        int64_t maxOverheadTicks = 0;
+        int64_t panelTicks = 0;
+        int64_t runtimeTicks = 0;
+        uint32_t frames = 0;
+        uint32_t panelsDrawn = 0;
+        uint32_t contentUpdates = 0;
+    };
+    constexpr double kPerfLogIntervalSeconds = 10.0;
+    PerfWindow g_perf;
+
+    int64_t PerfTicks()
+    {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        return now.QuadPart;
+    }
+
+    double PerfTicksToMs(int64_t ticks)
+    {
+        static const double msPerTick = [] {
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            return 1000.0 / static_cast<double>(frequency.QuadPart);
+        }();
+        return static_cast<double>(ticks) * msPerTick;
+    }
 
     std::mutex g_mutex;
     NextDispatch g_next;
@@ -112,6 +175,19 @@ namespace
     std::string GuidToKey(const IpcServer::PanelIdBytes& id)
     {
         return std::string(reinterpret_cast<const char*>(id.bytes), sizeof(id.bytes));
+    }
+
+    std::string PanelKeyHex(const std::string& key)
+    {
+        constexpr char hex[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(key.size() * 2);
+        for (const unsigned char byte : key)
+        {
+            result.push_back(hex[byte >> 4]);
+            result.push_back(hex[byte & 15]);
+        }
+        return result;
     }
 
     const XrGraphicsBindingD3D11KHR* FindD3D11Binding(const void* next)
@@ -1616,14 +1692,13 @@ namespace
         return swapchain;
     }
 
+    enum class PanelTextureCopyResult { Copied, Busy, Failed };
+
     // Copies the panel's latest shared D3D11 texture into the given
-    // swapchain image using the host's device context. The texture is
-    // shared cross-process by *name* (see IDXGIResource1::CreateSharedHandle
-    // on the sender side, this app's Sources/*.cs), since a raw NT handle
-    // value is only valid within the process that created it. This process
-    // opens the same underlying GPU resource by name via
-    // ID3D11Device1::OpenSharedResourceByName.
-    void UpdatePanelTexture(const IpcServer::PanelState& panel, ID3D11Texture2D* target)
+    // swapchain image using the host's device context. Dashboard textures use
+    // a keyed mutex so the producer and this process never access the texture
+    // concurrently; older source types without one keep the original path.
+    PanelTextureCopyResult UpdatePanelTexture(const IpcServer::PanelState& panel, PanelSwapchain& swapchain, ID3D11Texture2D* target)
     {
         if (g_d3dDevice == nullptr || g_d3dContext == nullptr || target == nullptr || !panel.hasFrame || panel.sharedHandleName.empty())
         {
@@ -1632,33 +1707,100 @@ namespace
                 " target=" + std::to_string(target != nullptr) +
                 " hasFrame=" + std::to_string(panel.hasFrame) +
                 " nameEmpty=" + std::to_string(panel.sharedHandleName.empty()) + ").");
-            return;
+            return PanelTextureCopyResult::Failed;
         }
 
-        Microsoft::WRL::ComPtr<ID3D11Device1> device1;
-        HRESULT hr = g_d3dDevice->QueryInterface(IID_PPV_ARGS(&device1));
-        if (FAILED(hr))
+        if (!swapchain.sharedTexture || swapchain.sharedName != panel.sharedHandleName)
         {
-            Logging::Log("UpdatePanelTexture: QueryInterface(ID3D11Device1) failed, hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + ".");
-            return;
+            swapchain.sharedTexture.Reset();
+            swapchain.sharedMutex.Reset();
+            swapchain.contentSnapshot.Reset();
+            swapchain.contentSnapshotUnavailable = false;
+            swapchain.hasContentSnapshot = false;
+            swapchain.sharedName = panel.sharedHandleName;
+
+            Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+            HRESULT hr = g_d3dDevice->QueryInterface(IID_PPV_ARGS(&device1));
+            if (FAILED(hr))
+            {
+                Logging::Log("UpdatePanelTexture: QueryInterface(ID3D11Device1) failed, hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + ".");
+                return PanelTextureCopyResult::Failed;
+            }
+
+            hr = device1->OpenSharedResourceByName(
+                    panel.sharedHandleName.c_str(),
+                    DXGI_SHARED_RESOURCE_READ,
+                    IID_PPV_ARGS(&swapchain.sharedTexture));
+            if (FAILED(hr))
+            {
+                swapchain.sharedTexture.Reset();
+                std::string nameNarrow;
+                for (const wchar_t c : panel.sharedHandleName) nameNarrow.push_back(c < 128 ? static_cast<char>(c) : '?');
+                Logging::Log("UpdatePanelTexture: OpenSharedResourceByName('" + nameNarrow + "') failed, hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + ".");
+                return PanelTextureCopyResult::Failed;
+            }
+
+            swapchain.sharedTexture.As(&swapchain.sharedMutex);
         }
 
-        std::wstring nameCopy = panel.sharedHandleName;
-        std::string nameNarrow(nameCopy.begin(), nameCopy.end());
-
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedTexture;
-        hr = device1->OpenSharedResourceByName(
-                panel.sharedHandleName.c_str(),
-                DXGI_SHARED_RESOURCE_READ,
-                IID_PPV_ARGS(&sharedTexture));
-        if (FAILED(hr))
+        if ((panel.hasHousing || swapchain.sharedMutex) && !swapchain.contentSnapshot && !swapchain.contentSnapshotUnavailable)
         {
-            Logging::Log("UpdatePanelTexture: OpenSharedResourceByName('" + nameNarrow + "') failed, hr=0x" + std::to_string(static_cast<unsigned long>(hr)) + ".");
-            return;
+            D3D11_TEXTURE2D_DESC snapshotDesc{};
+            swapchain.sharedTexture->GetDesc(&snapshotDesc);
+            snapshotDesc.BindFlags = 0;
+            snapshotDesc.MiscFlags = 0;
+            snapshotDesc.Usage = D3D11_USAGE_DEFAULT;
+            snapshotDesc.CPUAccessFlags = 0;
+            const HRESULT snapshotResult = g_d3dDevice->CreateTexture2D(&snapshotDesc, nullptr, &swapchain.contentSnapshot);
+            if (FAILED(snapshotResult))
+            {
+                swapchain.contentSnapshotUnavailable = true;
+                Logging::Log("UpdatePanelTexture: content snapshot creation failed, hr=0x" +
+                    std::to_string(static_cast<unsigned long>(snapshotResult)) + ".");
+            }
         }
 
-        g_d3dContext->CopyResource(target, sharedTexture.Get());
-        Logging::Log(Logging::LogLevel::Debug, "UpdatePanelTexture: successfully copied shared texture '" + nameNarrow + "'.");
+        if (swapchain.sharedMutex)
+        {
+            const HRESULT acquireResult = swapchain.sharedMutex->AcquireSync(0, 0);
+            if (acquireResult == WAIT_TIMEOUT)
+            {
+                return PanelTextureCopyResult::Busy;
+            }
+            if (acquireResult != S_OK)
+            {
+                Logging::Log("UpdatePanelTexture: keyed mutex acquire failed, hr=0x" +
+                    std::to_string(static_cast<unsigned long>(acquireResult)) + ".");
+                return PanelTextureCopyResult::Failed;
+            }
+
+            g_d3dContext->CopyResource(target, swapchain.sharedTexture.Get());
+            if (swapchain.contentSnapshot)
+            {
+                g_d3dContext->CopyResource(swapchain.contentSnapshot.Get(), swapchain.sharedTexture.Get());
+            }
+            const HRESULT releaseResult = swapchain.sharedMutex->ReleaseSync(0);
+            g_d3dContext->Flush();
+            if (FAILED(releaseResult))
+            {
+                Logging::Log("UpdatePanelTexture: keyed mutex release failed, hr=0x" +
+                    std::to_string(static_cast<unsigned long>(releaseResult)) + ".");
+                return PanelTextureCopyResult::Failed;
+            }
+        }
+        else
+        {
+            g_d3dContext->CopyResource(target, swapchain.sharedTexture.Get());
+            if (swapchain.contentSnapshot)
+            {
+                g_d3dContext->CopyResource(swapchain.contentSnapshot.Get(), swapchain.sharedTexture.Get());
+            }
+        }
+        if (swapchain.contentSnapshot)
+        {
+            swapchain.hasContentSnapshot = true;
+        }
+        return PanelTextureCopyResult::Copied;
     }
 
     XRAPI_ATTR XrResult XRAPI_CALL Hook_xrCreateSession(
@@ -1839,6 +1981,24 @@ namespace
             return next(session, frameEndInfo);
         }
 
+        const int64_t frameStartTicks = PerfTicks();
+        static XrSession s_timingSession = XR_NULL_HANDLE;
+        static int64_t s_previousTimingTicks = 0;
+        static int64_t s_timingIntervals = 0;
+        static int64_t s_timingLayerTicks = 0;
+        static uint32_t s_timingFrames = 0;
+        if (s_timingSession != session || (s_previousTimingTicks != 0 && PerfTicksToMs(frameStartTicks - s_previousTimingTicks) > 2000.0))
+        {
+            s_timingSession = session;
+            s_previousTimingTicks = 0;
+            s_timingIntervals = s_timingLayerTicks = 0;
+            s_timingFrames = 0;
+        }
+        const int64_t submissionInterval = s_previousTimingTicks == 0 ? 0 : frameStartTicks - s_previousTimingTicks;
+        s_previousTimingTicks = frameStartTicks;
+        static uint64_t s_frameIndex = 0;
+        ++s_frameIndex;
+
         ControllerInput::Update(session, localSpace, frameEndInfo->displayTime);
 
         if (IpcServer::ConsumeRecenterRequested())
@@ -1866,7 +2026,7 @@ namespace
         const HousingMotionSample housingMotion = UpdateHousingMotion();
 
         static int s_frameLogCounter = 0;
-        if ((s_frameLogCounter++ % 90) == 0)
+        if ((s_frameLogCounter++ % 90) == 0 && Logging::IsEnabled(Logging::LogLevel::Debug))
         {
             Logging::Log(Logging::LogLevel::Debug, "Hook_xrEndFrame: panels snapshot count=" + std::to_string(panels.size()) +
                 " viewSpaceValid=" + std::to_string(viewSpace != XR_NULL_HANDLE) +
@@ -1893,10 +2053,17 @@ namespace
         controllerQuads.reserve(8);
         bool anyHousedPanel = false;
         const donutz::ProbeLighting housingLighting = donutz::LightProbe::GetLighting();
-        // Head pose in LOCAL space for view-dependent housing highlights.
+        // Head pose in LOCAL space for view-dependent housing highlights;
+        // located on first use, only the quad-based housings need it.
         XrPosef headInLocal{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
         bool headInLocalValid = false;
-        {
+        bool headInLocalLocated = false;
+        const auto locateHeadInLocal = [&]() {
+            if (headInLocalLocated)
+            {
+                return;
+            }
+            headInLocalLocated = true;
             PFN_xrLocateSpace locateSpace;
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
@@ -1910,7 +2077,7 @@ namespace
                 headInLocal = location.pose;
                 headInLocalValid = true;
             }
-        }
+        };
         std::vector<XrCompositionLayerQuad> housingBack;
         std::vector<XrCompositionLayerQuad> housingFront;
         struct MeshHousing
@@ -1924,6 +2091,9 @@ namespace
         std::vector<MeshHousing> stableHousings;
         std::vector<MeshHousing> projectionHousings;
 
+        const int64_t panelsStartTicks = PerfTicks();
+        uint32_t panelsDrawn = 0;
+        uint32_t contentUpdates = 0;
         for (const auto& panel : panels)
         {
             if (panel.isVisor || !panel.enabled || !panel.hasFrame || panel.frameWidth <= 0 || panel.frameHeight <= 0)
@@ -1938,35 +2108,101 @@ namespace
                 Logging::Log("Hook_xrEndFrame: EnsurePanelSwapchain failed for panel (w=" + std::to_string(panel.frameWidth) + " h=" + std::to_string(panel.frameHeight) + ").");
                 continue;
             }
+            panelSwapchain->lastDrawnFrame = s_frameIndex;
 
-            uint32_t imageIndex = 0;
-            if (XR_FAILED(acquireImage(panelSwapchain->swapchain, nullptr, &imageIndex)))
-            {
-                Logging::Log("Hook_xrEndFrame: xrAcquireSwapchainImage failed.");
-                continue;
-            }
-
-            XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
-            waitInfo.timeout = XR_INFINITE_DURATION;
-            if (XR_FAILED(waitImage(panelSwapchain->swapchain, &waitInfo)))
-            {
-                XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-                releaseImage(panelSwapchain->swapchain, &releaseInfo);
-                continue;
-            }
-
-            UpdatePanelTexture(panel, panelSwapchain->images[imageIndex]);
-            if (panel.hasHousing)
-            {
-                ContentBounds::Update(key, g_d3dDevice, g_d3dContext, panelSwapchain->images[imageIndex]);
-            }
             const bool stereoQuadMode = panel.housing.renderMode == 2 || panel.housing.renderMode == 4 ||
                 panel.housing.renderMode == 5;
-            const bool meshContentReady = panel.hasHousing && stereoQuadMode &&
-                HousingRenderer::UpdateContent(g_d3dDevice, g_d3dContext, key, panelSwapchain->images[imageIndex]);
+            const bool wantsHousingContent = panel.hasHousing && stereoQuadMode;
+            bool meshContentReady = wantsHousingContent && HousingRenderer::HasContent(key);
 
-            XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-            releaseImage(panelSwapchain->swapchain, &releaseInfo);
+            // The swapchain is only acquired, written and released while the
+            // source's latest frame has not reached all of its images yet (or
+            // a late refresh/retry is due). On all other frames the quad keeps
+            // referencing the swapchain and the runtime shows its most
+            // recently released image, which costs nothing here.
+            const bool newContent = !panelSwapchain->hasContent ||
+                panelSwapchain->copiedSequence != panel.frameSequence ||
+                panelSwapchain->sharedName != panel.sharedHandleName;
+            const uint32_t imageCount = static_cast<uint32_t>(panelSwapchain->images.size());
+            bool refresh = wantsHousingContent && !meshContentReady;
+            if (newContent)
+            {
+                panelSwapchain->pendingCopies = imageCount;
+                panelSwapchain->lateRefreshInFrames = kLateRefreshFrames;
+            }
+            else
+            {
+                if (panelSwapchain->pendingCopies == 0 && panelSwapchain->lateRefreshInFrames > 0 &&
+                    --panelSwapchain->lateRefreshInFrames == 0)
+                {
+                    panelSwapchain->pendingCopies = imageCount;
+                }
+                if (panelSwapchain->retryInFrames > 0 && --panelSwapchain->retryInFrames == 0)
+                {
+                    refresh = true;
+                }
+            }
+
+            const bool copyContent = panelSwapchain->pendingCopies > 0 || refresh;
+            if (copyContent)
+            {
+                uint32_t imageIndex = 0;
+                if (XR_FAILED(acquireImage(panelSwapchain->swapchain, nullptr, &imageIndex)))
+                {
+                    Logging::Log("Hook_xrEndFrame: xrAcquireSwapchainImage failed.");
+                    continue;
+                }
+
+                XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+                waitInfo.timeout = XR_INFINITE_DURATION;
+                if (XR_FAILED(waitImage(panelSwapchain->swapchain, &waitInfo)))
+                {
+                    XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                    releaseImage(panelSwapchain->swapchain, &releaseInfo);
+                    continue;
+                }
+
+                const PanelTextureCopyResult copyResult = UpdatePanelTexture(panel, *panelSwapchain, panelSwapchain->images[imageIndex]);
+                const bool copied = copyResult == PanelTextureCopyResult::Copied;
+                const bool cached = !copied && panelSwapchain->hasContentSnapshot;
+                if (cached)
+                {
+                    g_d3dContext->CopyResource(panelSwapchain->images[imageIndex], panelSwapchain->contentSnapshot.Get());
+                }
+                if ((copied || cached || copyResult == PanelTextureCopyResult::Failed) && wantsHousingContent)
+                {
+                    meshContentReady = HousingRenderer::UpdateContent(g_d3dDevice, g_d3dContext, key, panelSwapchain->images[imageIndex]);
+                }
+
+                XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                releaseImage(panelSwapchain->swapchain, &releaseInfo);
+
+                if (copyResult == PanelTextureCopyResult::Busy && !cached)
+                {
+                    continue;
+                }
+
+                if (copyResult != PanelTextureCopyResult::Busy)
+                {
+                    panelSwapchain->hasContent = true;
+                    panelSwapchain->copiedSequence = panel.frameSequence;
+                    if (panelSwapchain->pendingCopies > 0)
+                    {
+                        --panelSwapchain->pendingCopies;
+                    }
+                    panelSwapchain->retryInFrames = copied ? 0 : kSharedTextureRetryFrames;
+                }
+                if (copied)
+                {
+                    ++contentUpdates;
+                }
+            }
+            ++panelsDrawn;
+
+            if (panel.hasHousing && panelSwapchain->contentSnapshot)
+            {
+                ContentBounds::Update(key, g_d3dDevice, g_d3dContext, panelSwapchain->contentSnapshot.Get(), copyContent);
+            }
 
             XrCompositionLayerQuad quad{ XR_TYPE_COMPOSITION_LAYER_QUAD };
             // Without this flag the compositor treats the quad's texture as
@@ -2121,6 +2357,10 @@ namespace
                 housingBack.clear();
                 housingFront.clear();
                 XrPosef headPose{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+                if (quad.space == localSpace)
+                {
+                    locateHeadInLocal();
+                }
                 if (quad.space == localSpace && headInLocalValid)
                 {
                     headPose = headInLocal;
@@ -2145,6 +2385,27 @@ namespace
             else
                 quads.push_back(quad);
         }
+
+        // Panels that are no longer drawn (disabled or removed) give up their
+        // shared texture, so a source the app has since disposed is not kept
+        // alive; it is reopened and copied again when the panel returns.
+        {
+            std::lock_guard<std::mutex> lock(g_swapchainMutex);
+            for (auto& entry : g_panelSwapchains)
+            {
+                PanelSwapchain& swapchain = entry.second;
+                if (swapchain.sharedTexture && swapchain.lastDrawnFrame != s_frameIndex)
+                {
+                    swapchain.sharedTexture.Reset();
+                    swapchain.sharedMutex.Reset();
+                    swapchain.contentSnapshot.Reset();
+                    swapchain.hasContentSnapshot = false;
+                    swapchain.sharedName.clear();
+                    swapchain.hasContent = false;
+                }
+            }
+        }
+        const int64_t panelsEndTicks = PerfTicks();
 
         // Controller marker + laser visualization quads (see
         // ControllerInput::GetVisuals). Poses are already expressed in
@@ -2701,6 +2962,7 @@ namespace
 		{
 			XrCompositionLayerQuad eyes[2];
 			XrCompositionLayerQuad fallbackContent;
+			std::string key;
 			float distance;
 		};
 		std::vector<StereoHousing> stereoHousings;
@@ -2759,6 +3021,7 @@ namespace
 				const std::vector<HousingRenderer::Instance> single(1, inst);
 				StereoHousing stereo{};
 				stereo.fallbackContent = mesh->fallbackContent;
+				stereo.key = inst.key;
 				stereo.distance = board.distance;
 				for (uint32_t v = 0; ok && v < 2; ++v)
 				{
@@ -2843,6 +3106,32 @@ namespace
 		// The housings no longer share a depth buffer: nearer ones are composed last.
 		std::stable_sort(stereoHousings.begin(), stereoHousings.end(),
 			[](const StereoHousing& a, const StereoHousing& b) { return a.distance > b.distance; });
+		static std::vector<std::string> lastStereoOrder;
+		if (Logging::IsEnabled(Logging::LogLevel::Debug))
+		{
+			std::vector<std::string> order;
+			order.reserve(stereoHousings.size());
+			for (const auto& housing : stereoHousings) order.push_back(housing.key);
+			if (order != lastStereoOrder)
+			{
+				std::string message = "Hook_xrEndFrame: stereo candidate order changed (far to near):";
+				for (const auto& housing : stereoHousings)
+				{
+					const auto& position = housing.eyes[0].pose.position;
+					message += " [panel=" + PanelKeyHex(housing.key) + " distance=" + std::to_string(housing.distance) +
+						" position=(" + std::to_string(position.x) + "," + std::to_string(position.y) + "," +
+						std::to_string(position.z) + ") left=" +
+						std::to_string(reinterpret_cast<uintptr_t>(housing.eyes[0].subImage.swapchain)) + " right=" +
+						std::to_string(reinterpret_cast<uintptr_t>(housing.eyes[1].subImage.swapchain)) + "]";
+				}
+				Logging::Log(Logging::LogLevel::Debug, message);
+				lastStereoOrder = std::move(order);
+			}
+		}
+		else
+		{
+			lastStereoOrder.clear();
+		}
 		static int lastHousingState = -1;
 		const int housingState = housingGroups.empty() ? -1 : (allStereoOk ? 1 : 0);
 		if (housingState != lastHousingState || (!housingGroups.empty() && (s_frameLogCounter % 600) == 1))
@@ -2941,13 +3230,59 @@ namespace
 
         XrFrameEndInfo combinedFrameEndInfo = *frameEndInfo;
         combinedFrameEndInfo.layerCount = static_cast<uint32_t>(combinedLayers.size());
-        if ((s_frameLogCounter % 180) == 2)
-        {
-            Logging::Log("Hook_xrEndFrame: submitting " + std::to_string(combinedLayers.size()) + " layers (" + std::to_string(quads.size()) + " quads).");
-        }
         combinedFrameEndInfo.layers = combinedLayers.data();
 
+        const int64_t runtimeStartTicks = PerfTicks();
         const XrResult endResult = next(session, &combinedFrameEndInfo);
+        const int64_t runtimeEndTicks = PerfTicks();
+        if (submissionInterval > 0 && XR_SUCCEEDED(endResult))
+        {
+            s_timingIntervals += submissionInterval;
+            s_timingLayerTicks += runtimeStartTicks - frameStartTicks;
+            ++s_timingFrames;
+            if (PerfTicksToMs(s_timingIntervals) >= 500.0)
+            {
+                IpcServer::PublishFrameTiming(static_cast<float>(PerfTicksToMs(s_timingIntervals) / s_timingFrames),
+                    static_cast<float>(PerfTicksToMs(s_timingLayerTicks) / s_timingFrames));
+                s_timingIntervals = s_timingLayerTicks = 0;
+                s_timingFrames = 0;
+            }
+        }
+
+        // Cost summary: the time this layer adds in front of the runtime's
+        // own xrEndFrame, and how often panel content actually had to be
+        // copied.
+        {
+            PerfWindow& perf = g_perf;
+            if (perf.frames == 0)
+            {
+                perf.startTicks = frameStartTicks;
+            }
+            const int64_t overheadTicks = runtimeStartTicks - frameStartTicks;
+            perf.overheadTicks += overheadTicks;
+            perf.maxOverheadTicks = (std::max)(perf.maxOverheadTicks, overheadTicks);
+            perf.panelTicks += panelsEndTicks - panelsStartTicks;
+            perf.runtimeTicks += runtimeEndTicks - runtimeStartTicks;
+            perf.panelsDrawn += panelsDrawn;
+            perf.contentUpdates += contentUpdates;
+            ++perf.frames;
+            const double seconds = PerfTicksToMs(runtimeEndTicks - perf.startTicks) / 1000.0;
+            if (seconds >= kPerfLogIntervalSeconds)
+            {
+                const double frames = static_cast<double>(perf.frames);
+                char message[400];
+                sprintf_s(message,
+                    "Hook_xrEndFrame: perf over %u frames (%.1f s): layer overhead avg %.3f ms, max %.3f ms "
+                    "(panel content %.3f ms); runtime xrEndFrame avg %.3f ms; %.1f panels, %.2f content updates per frame; "
+                    "submitting %zu layers (%zu quads).",
+                    perf.frames, seconds, PerfTicksToMs(perf.overheadTicks) / frames, PerfTicksToMs(perf.maxOverheadTicks),
+                    PerfTicksToMs(perf.panelTicks) / frames, PerfTicksToMs(perf.runtimeTicks) / frames,
+                    perf.panelsDrawn / frames, perf.contentUpdates / frames, combinedLayers.size(), quads.size());
+                Logging::Log(message);
+                perf = PerfWindow{};
+            }
+        }
+
         static int s_endFailLogs = 0;
         if (XR_FAILED(endResult) && s_endFailLogs < 20)
         {

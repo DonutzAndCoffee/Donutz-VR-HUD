@@ -62,6 +62,15 @@ namespace Donutz_VR_HUD
             value is bool b ? !b : value;
     }
 
+    public sealed class InverseBooleanToVisibilityConverter : IValueConverter
+    {
+        public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+            value is bool b && b ? Visibility.Collapsed : Visibility.Visible;
+
+        public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+            throw new NotSupportedException();
+    }
+
     /// <summary>
     /// Determines the panel list item border: highlights the currently
     /// selected/edited panel (e.g. via the active-nudge/edit-mode combo box)

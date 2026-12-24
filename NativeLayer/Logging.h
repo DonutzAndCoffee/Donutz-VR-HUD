@@ -16,7 +16,8 @@ namespace Logging
 	// output (e.g. per-frame texture updates) that's only useful when
 	// actively troubleshooting. Default level is Info; the managed app can
 	// switch to Debug via a checkbox, which writes "Debug" into
-	// %ProgramData%\DonutzVrHud\LogLevel.txt (see Logging.cpp).
+	// %ProgramData%\DonutzVrHud\LogLevel.txt (see Logging.cpp); the layer
+	// picks a change up within a second.
 	enum class LogLevel
 	{
 		Info,
@@ -24,6 +25,9 @@ namespace Logging
 	};
 
 	void Log(LogLevel level, const std::string& message);
+
+	// Lets per-frame call sites skip building a message that would be dropped.
+	bool IsEnabled(LogLevel level);
 
 	// Convenience overload: defaults to Info to keep existing call sites unchanged.
 	inline void Log(const std::string& message)

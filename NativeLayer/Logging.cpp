@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <fstream>
 #include <mutex>
 
@@ -9,6 +10,8 @@ namespace
 {
 	std::mutex g_logMutex;
 	std::once_flag g_resetLogOnceFlag;
+	std::atomic<int> g_cachedLogLevel{ -1 };
+	std::atomic<ULONGLONG> g_logLevelReadAt{ 0 };
 
 	// Use a fixed, well-known system-wide location instead of %TEMP%.
 	// %TEMP% resolves per-user (and differently again when the host process
@@ -40,8 +43,9 @@ namespace
 	// itself, so it has no way to set an environment variable the host
 	// process would inherit. Writing to a shared, well-known file lets the
 	// managed UI toggle verbose logging without needing to touch iRacing's
-	// environment. Re-read on every call (cheap - the file just holds a few
-	// bytes) so a toggle in the UI takes effect without restarting iRacing.
+	// environment. Re-read at most once per second, so a toggle in the UI
+	// takes effect without restarting iRacing while the per-frame debug
+	// log sites in xrEndFrame do not open a file on every call.
 	std::wstring LogLevelFilePath()
 	{
 		return BaseDir() + L"\\LogLevel.txt";
@@ -49,6 +53,13 @@ namespace
 
 	Logging::LogLevel CurrentLogLevel()
 	{
+		const ULONGLONG now = GetTickCount64();
+		const int cached = g_cachedLogLevel.load(std::memory_order_relaxed);
+		if (cached >= 0 && now - g_logLevelReadAt.load(std::memory_order_relaxed) < 1000)
+		{
+			return static_cast<Logging::LogLevel>(cached);
+		}
+
 		std::ifstream file(LogLevelFilePath());
 		std::string value;
 		if (file.is_open())
@@ -56,19 +67,25 @@ namespace
 			std::getline(file, value);
 		}
 
-		if (_stricmp(value.c_str(), "Debug") == 0)
-		{
-			return Logging::LogLevel::Debug;
-		}
-		return Logging::LogLevel::Info;
+		const Logging::LogLevel level = _stricmp(value.c_str(), "Debug") == 0
+			? Logging::LogLevel::Debug
+			: Logging::LogLevel::Info;
+		g_logLevelReadAt.store(now, std::memory_order_relaxed);
+		g_cachedLogLevel.store(static_cast<int>(level), std::memory_order_relaxed);
+		return level;
 	}
 }
 
 namespace Logging
 {
+	bool IsEnabled(LogLevel level)
+	{
+		return level <= CurrentLogLevel();
+	}
+
 	void Log(LogLevel level, const std::string& message)
 	{
-		if (level > CurrentLogLevel())
+		if (!IsEnabled(level))
 		{
 			return;
 		}

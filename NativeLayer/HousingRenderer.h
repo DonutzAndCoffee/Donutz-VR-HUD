@@ -40,6 +40,10 @@ namespace HousingRenderer
 	bool UpdateContent(ID3D11Device* device, ID3D11DeviceContext* context,
 		const std::string& key, ID3D11Texture2D* source);
 
+	// True while a snapshot from UpdateContent is cached for the panel, so
+	// frames without new display content can keep rendering from it.
+	bool HasContent(const std::string& key);
+
 	// Called once per frame with keys from all reference spaces.
 	void PruneMeshes(const std::vector<std::string>& liveKeys);
 

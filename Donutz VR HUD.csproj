@@ -9,9 +9,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>1.8.0</Version>
-    <AssemblyVersion>1.8.0.0</AssemblyVersion>
-    <FileVersion>1.8.0.0</FileVersion>
+    <Version>1.9.0</Version>
+    <AssemblyVersion>1.9.0.0</AssemblyVersion>
+    <FileVersion>1.9.0.0</FileVersion>
     <!--
       CefSharp's build targets only copy libcef.dll, the .pak resource
       files, locales, and the BrowserSubprocess next to the output when
@@ -61,6 +61,7 @@
     <PackageReference Include="SharpDX.DirectInput" Version="4.2.0" />
     <PackageReference Include="Silk.NET.OpenXR.Extensions.KHR" Version="2.22.0" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
   </ItemGroup>
 
   <!--
@@ -90,6 +91,7 @@
     </None>
     <None Include=".github\copilot-instructions.md" />
     <None Include="NativeLayer\NativeLayer.vcxproj" />
+    <None Include="session-state\files\cockpit-check\CockpitCheck.csproj" />
     <None Include="session-state\files\led-size-verification\LedSizeVerification.csproj" />
     <None Include="session-state\files\motion-protocol-verification\MotionVerification.csproj" />
     <None Include="session-state\files\release-171-verification\ReleaseVerification.csproj" />

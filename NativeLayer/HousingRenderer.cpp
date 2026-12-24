@@ -989,6 +989,13 @@ namespace HousingRenderer
 		return true;
 	}
 
+	bool HasContent(const std::string& key)
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		const auto it = g_contents.find(key);
+		return it != g_contents.end() && it->second.srv;
+	}
+
 	void PruneMeshes(const std::vector<std::string>& liveKeys)
 	{
 		std::lock_guard<std::mutex> lock(g_mutex);

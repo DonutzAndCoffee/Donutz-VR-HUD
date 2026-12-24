@@ -143,6 +143,41 @@ bauen:
     anvisiert; Grün = ein Panel wird gerade gehalten (der Strahl kürzt
     sich dabei automatisch bis zum gehaltenen Panel).
 
+## Kosten pro Frame (Dashboard-Pfad)
+
+`Hook_xrEndFrame` läuft im Render-Thread des Spiels; alles dort kostet Frametime.
+
+- Die WPF-App meldet jeden neuen Frame einer Quelle per `UpdateFrame`. Der Layer
+  zählt das pro Panel mit (`PanelState::frameSequence`) und fasst die Swapchain eines
+  Panels nur an (`xrAcquireSwapchainImage` / Wait / `CopyResource` / Release), wenn
+  sich dieser Zähler geändert hat. In allen anderen Frames referenziert das Quad nur
+  die Swapchain, und die Runtime zeigt das zuletzt freigegebene Bild.
+- Die Shared-Textur einer Quelle wird einmal per Name geöffnet und im
+  `PanelSwapchain` gehalten, bis die Quelle einen anderen Namen meldet oder das Panel
+  nicht mehr gezeichnet wird.
+- Ein neuer Frame wird in jedes Bild der Swapchain geschrieben, ein Bild pro
+  VR-Frame (`PanelSwapchain::pendingCopies`). Browser-Dashboard-Texturen werden dabei
+  über einen D3D11-Keyed-Mutex zwischen WPF-Producer und Spielprozess übergeben; auch
+  die Desktop-Vorschau verwendet diesen Mutex. Kann der Render-Thread ihn gerade nicht
+  übernehmen, wird das zuletzt vollständig kopierte Bild verwendet und die Kopie im
+  nächsten Frame erneut versucht. Andere Quellen ohne Mutex behalten den bisherigen
+  Kopierpfad. Nach `kLateRefreshFrames` Frames ohne neuen Inhalt folgt ein
+  weiterer Durchgang; damit landet auch der einzige Frame einer statischen Quelle
+  sicher im Headset.
+- Der Display-Snapshot der Stereo-Gehäuse (inkl. Mipmaps) und die
+  `ContentBounds`-Messung werden ebenfalls nur bei neuem Inhalt erneuert.
+- `LogLevel.txt` wird höchstens einmal pro Sekunde gelesen, nicht bei jedem
+  Log-Aufruf.
+
+Alle 10 Sekunden schreibt der Layer eine Zeile `Hook_xrEndFrame: perf over ...` ins
+Log: mittlere und maximale Zeit, die der Layer vor dem `xrEndFrame` der Runtime
+verbraucht, den Anteil der Panel-Inhalte daran, die Dauer des Runtime-`xrEndFrame`
+und die Zahl der Inhaltskopien pro Frame. Die Zeile misst CPU-Zeit im Render-Thread;
+GPU-Zeit ist darin nicht enthalten. Bei aktivierter Debug-Protokollierung meldet
+`stereo candidate order changed` Änderungen der abstandssortierten Stereo-Panel-Liste
+mit Panel-ID (GUID-Bytes in Hex), Position, Abstand und Swapchain-Handles. Das ist die
+Kandidatenliste vor einer etwaigen Kürzung durch das Composition-Layer-Limit.
+
 ## Stereo-Gehäuse-Regressionstest
 
 `Tests\HousingStereoTests.cpp` nutzt den echten D3D11-WARP-Renderer mit
@@ -150,14 +185,20 @@ Debug-Layer und einen simulierten OpenXR-Compositor. Geprüft werden
 90°/180°-Ansichten, canted Augen, Kopfbewegung, LOCAL/VIEW,
 zugeschnittener Inhalt, pixelgenaue Display-Zuordnung, unabhängige
 Strahlvergleiche der Stereo-Quads aus den aktuellen (nicht den vom Spiel
-eingereichten) Augenposen, Ausrichtung zum Kopf, Reihenfolge fern nach nah,
+   eingereichten) Augenposen, Ausrichtung zum Kopf, Reihenfolge fern nach nah,
 Layer-Budget einschließlich des Edit-Shortcut-HUDs bei knappem Layerbudget,
 Texturbesitz vor/nach Release, Fehler-Fallback, Swapchain-Wiederverwendung und
 Wiederherstellung des D3D-Zustands. Für den nicht auswählbaren Projektionsmodus prüft
 der Test außerdem die optionale OpenXR-Tiefenebene inklusive D32-Ausgabe der
 Gehäusegeometrie; ohne Extension wird weiterhin ohne Depth gerendert. Zusätzlich werden der stabile Mesh-Pfad mit separatem Dashboard in
 Originalauflösung (auch bei 50 % Gehäuse-Scale), Profilwechsel, gemischte
-Mesh-/Stereo-Panels und Moduswechsel geprüft.
+Mesh-/Stereo-Panels und Moduswechsel geprüft. Außerdem prüft der Test mit einer
+echt benannten Shared-Textur, dass eine Dashboard-Swapchain nur bei neuem Inhalt
+(plus den zwei Nachkopien) beschrieben wird, dass die Shared-Textur geöffnet bleibt,
+bei neuem Namen neu geöffnet und bei entferntem Panel freigegeben wird, und dass das
+Stereo-Gehäuse ohne neuen Inhalt aus seinem Snapshot weiterrendert. Ein zusätzlicher
+Test mit zwei D3D11-Devices und drei Swapchain-Bildern prüft wiederholte Keyed-Mutex-
+Zugriffe sowie das letzte vollständige Bild während eines gesperrten Schreibzugriffs.
 Der Test ersetzt keine Stabilitätsprüfung mit der tatsächlichen VR-Runtime.
 
 Aus einer x64 Native Tools PowerShell im Verzeichnis `NativeLayer`
@@ -168,6 +209,15 @@ $testOut = Join-Path $env:TEMP 'DonutzHousingTests'
 New-Item -ItemType Directory -Force $testOut | Out-Null
 cl /nologo /EHsc /std:c++20 /DNOMINMAX "/I$env:OPENXR_SDK_INCLUDE" Tests\HousingStereoTests.cpp HousingRenderer.cpp "/Fo$testOut\\" "/Fe$testOut\HousingStereoTests.exe" /link d3d11.lib d3dcompiler.lib dxgi.lib windowscodecs.lib ole32.lib uuid.lib
 if ($LASTEXITCODE -eq 0) { & "$testOut\HousingStereoTests.exe" }
+```
+
+`Tests\ContentBoundsTests.cpp` prüft `ContentBounds.cpp` auf WARP gegen eine
+Brute-Force-Bounding-Box (leere, volle, zufällige Inhalte, Alpha-Schwelle) und dass
+unveränderter Inhalt nicht erneut gemessen wird:
+
+```powershell
+cl /nologo /EHsc /std:c++20 Tests\ContentBoundsTests.cpp ContentBounds.cpp "/Fo$testOut\\" "/Fe$testOut\ContentBoundsTests.exe" /link d3d11.lib
+if ($LASTEXITCODE -eq 0) { & "$testOut\ContentBoundsTests.exe" }
 ```
 
 ## Noch offen (nicht in diesem Schritt umgesetzt)

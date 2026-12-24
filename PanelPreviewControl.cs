@@ -101,7 +101,7 @@ namespace Donutz_VR_HUD
         {
             if (e.PropertyName is nameof(OverlayPanel.SourceType) or nameof(OverlayPanel.Url) or
                 nameof(OverlayPanel.ImagePath) or nameof(OverlayPanel.WindowHandle) or
-                nameof(OverlayPanel.WidthMeters) or nameof(OverlayPanel.HeightMeters))
+                nameof(OverlayPanel.WidthMeters) or nameof(OverlayPanel.HeightMeters) or nameof(OverlayPanel.SystemShowFrameTiming))
             {
                 _sourceDirty = true;
                 _sourceChanged = Stopwatch.GetTimestamp();
@@ -152,7 +152,7 @@ namespace Donutz_VR_HUD
                         _starting = true;
                         try
                         {
-                            await source.StartAsync(_panel);
+                            await source.StartAsync(_panel, () => (Window.GetWindow(this) as MainWindow)?.FrameTimingClient);
                         }
                         finally
                         {

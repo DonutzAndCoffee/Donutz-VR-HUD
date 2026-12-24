@@ -17,15 +17,19 @@ The two components communicate via a local **named pipe IPC channel** (panel tra
   - Web dashboards (via WebView2/CEF)
   - Captured application windows
   - Static images
+  - System indicator (Windows default microphone mute state)
   - HUD text
   - Panel highlight overlays
   - Test pattern (for calibration)
 - Per-panel **head-locked** or **cockpit-fixed** placement, with optional opaque or alpha-blended background.
+- Optionally show each non-visor panel only while the driver is in the car in iRacing. This reads iRacing's `IsOnTrackCar` live telemetry directly, including in the pits; no SimHub bridge is needed. The panel is hidden if telemetry is unavailable or stale, and its desktop preview is unaffected. Existing panels retain their previous behavior by default.
+- Optional **iRacing peripheral spotter**: a soft, configurable edge shade indicates cars on either side using live iRacing spotter telemetry.
 - Optional per-panel **3D housing**: a bezel/case that adapts to the panel size, with independently adjustable top, bottom, left and right thickness. Choose a logo image and place it at the top center or in any frame corner. Depth, display recess, color, roughness, metallic and corner size are also configurable. It is lit only by the sim's own rendered image, so it automatically gets dark at night or in tunnels.
 - **VR controller interaction** (experimental): grab-and-move panels with the grip button and fine-nudge them with the thumbstick, using standard OpenXR actions — no SteamVR-specific SDK required, so it works with any OpenXR runtime.
 - **Profiles** for saving/restoring different panel layouts per game or session.
 - **SimHub** integration for telemetry data and optional per-housing LED effects on all four edges.
 - Automatic detection of the active game/process.
+- A system tray icon remains available while the app runs. Its menu can open the window or exit the app; the optional close-to-tray setting hides the window instead of exiting.
 - Version display and GitHub release check at startup, with a manual retry and a link to the latest release downloads. The check contacts the public GitHub API and does not install updates automatically.
 - English UI.
 - Dark mode support (WPF-UI).
@@ -41,6 +45,20 @@ Demo Video: https://www.youtube.com/watch?v=1OoOyWGcSLQ
 
 
 
+
+## iRacing peripheral spotter
+
+In global settings, enable **iRacing peripheral spotter** and adjust its color, intensity and gradient width. It is off by default, independent of panels and the visor, and saved globally rather than in profiles. With the overlay connected, **Preview both sides in VR** shows the effect without live traffic; the preview ends when settings close or the overlay stops. Its position and appearance depend on the headset's field of view, so check the effect in the headset and adjust it before driving.
+
+The spotter reads iRacing's `CarLeftRight` shared-memory telemetry directly; SimHub is not required. The left/right shade refers to the car's sides, but stays fixed to the headset when looking around. Clear/off, disconnected, invalid, busy or stale telemetry hides the warning; the status in settings distinguishes available data from unavailable or off. A missing warning does **not** prove the sides are clear. This is an aid, not a substitute for checking your surroundings. If the HUD stops responding, the updated native layer hides the transient indicator after one second. Update the HUD app and native layer together. Actual iRacing and headset testing is still needed.
+
+## System panel
+
+Select **System** as a panel source for a transparent microphone indicator. Green means the Windows default recording device is unmuted, red means muted, and amber with a question mark means the device status is unavailable. The default multimedia recording device is checked twice per second, including after device changes. This is the Windows device mute state, not an application's mute or push-to-talk state; no audio is recorded. Use a small square panel, disable **Black instead of transparency**, and position it in the cockpit. The usual panel visibility and profile settings also apply.
+
+Enable **Show frame timing and iRacing headroom** for a wider display. **XR gap** is the average interval between the host's OpenXR `xrEndFrame` calls and its reciprocal call rate; **HUD time** is the layer's elapsed time before the runtime call. The call rate is not necessarily the displayed FPS; elapsed time can include waits and is not GPU time or CPU execution time. These two values need an active VR session and matching updated native layer and app.
+
+For iRacing, **iR spare FG / GPU** shows `100% - CpuUsageFG / GpuUsage`, respectively. iRacing describes these as fractions of available time used by the foreground thread and GPU, averaged over one second. Negative spare means the reported usage exceeds 100%. **iR highest** compares foreground CPU (FG), background CPU (BG), and GPU reported usage as a possible bottleneck clue; values within 3 percentage points of the maximum are shown together. This is not a diagnosis of the actual limiting component, and spare is iRacing's own budget estimate, not the VR compositor's total headroom. It does not account for other applications or prove CPU vs GPU causation. Outside iRacing, or when telemetry is unavailable or stale, these fields show `--`. The desktop preview can display live iRacing telemetry even with the overlay stopped. Adjust panel dimensions to approximately 3:1 for the timing display.
 
 ## Panel preview
 
@@ -93,11 +111,11 @@ Protocol v1: ASCII `DLED`, version byte `1`, reserved byte `0`, little-endian `u
 ## Installation (prebuilt release)
 
 1. Install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) if not already present.
-2. Download `DonutzVRHUD-v1.8.0-win-x64.zip` from the [Releases](https://github.com/DonutzAndCoffee/Donutz-VR-HUD/releases) page and extract it to a permanent folder (the OpenXR layer is registered from this location).
+2. Download `DonutzVRHUD-v1.9.0-win-x64.zip` from the [Releases](https://github.com/DonutzAndCoffee/Donutz-VR-HUD/releases) page and extract it to a permanent folder (the OpenXR layer is registered from this location).
 3. Start `Donutz VR HUD.exe` and use the layer registration button in the app to register the OpenXR API layer (requires administrator rights).
 4. Start your OpenXR sim (e.g. iRacing) in VR.
 
-When upgrading, close the HUD and your VR application, extract the complete new package, and register the layer from the new location. The v1.8 app and native layer use updated housing and LED IPC formats and must be updated together. Follow the SimHub LED setup above to update the bridge for motion telemetry.
+When upgrading, close the HUD and your VR application, extract the complete new package, and register the layer from the new location. The v1.9 app and native layer use updated housing, cockpit, and LED IPC formats and must be updated together. Follow the SimHub LED setup above to update the bridge for motion telemetry.
 
 ## Changelog
 
@@ -192,6 +210,8 @@ When upgrading, close the HUD and your VR application, extract the complete new 
 
 1. Launch the `Donutz VR HUD` WPF app to configure your overlay panels (source, position, size, etc.) and save a profile.
 2. Start iRacing (or another OpenXR title) with the layer registered — the native layer will pick up panel updates from the WPF app over the IPC channel and render them as quad layers in the VR session.
+
+Enable automatic profile loading and saving in the Profiles section. With SimHub's web server running, the HUD tracks the detected game and car independently of the selected profile. On a car change or sim exit, automatic saving updates the exact game/car profile or creates one; a fallback or another car's profile is not overwritten. If SimHub has not reported both a game and a car, saving is skipped and reported. A temporary SimHub connection failure does not count as a sim exit. Check the profile status and application log if saving fails.
 
 ### Using OpenVR-only sims (Assetto Corsa, AMS2, …) via OpenComposite
 

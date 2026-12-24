@@ -42,6 +42,7 @@ namespace Donutz_VR_HUD.Sources
 
         private const int D3D_DRIVER_TYPE_HARDWARE = 1;
         private const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+        private const uint D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX = 0x100;
         private const uint D3D11_SDK_VERSION = 7;
 
         private readonly D3D11 _d3d11 = D3D11.GetApi();
@@ -52,6 +53,7 @@ namespace Donutz_VR_HUD.Sources
         private ComPtr<ID3D11Device1> _device1;
         private ComPtr<ID3D11DeviceContext> _context;
         private ComPtr<ID3D11Texture2D> _texture;
+        private ComPtr<IDXGIKeyedMutex> _keyedMutex;
         private nint _sharedHandle;
         private string _sharedHandleName = string.Empty;
 
@@ -130,20 +132,26 @@ namespace Donutz_VR_HUD.Sources
         /// </summary>
         private unsafe void CopyPixelsToTexture(IntPtr buffer, int width, int height)
         {
-            var stride = width * 4;
-            _context.UpdateSubresource(
-                new ComPtr<ID3D11Resource>((ID3D11Resource*)_texture.Handle),
-                0,
-                null,
-                (void*)buffer,
-                (uint)stride,
-                0);
+            if (!TryAcquireWriteAccess())
+            {
+                return;
+            }
 
-            // Ensure the GPU write is actually submitted before the native
-            // OpenXR layer (a different process) opens the shared handle and
-            // copies from it - otherwise it can read stale/empty data even
-            // though our copy above "succeeded".
-            _context.Flush();
+            try
+            {
+                var stride = width * 4;
+                _context.UpdateSubresource(
+                    new ComPtr<ID3D11Resource>((ID3D11Resource*)_texture.Handle),
+                    0,
+                    null,
+                    (void*)buffer,
+                    (uint)stride,
+                    0);
+            }
+            finally
+            {
+                ReleaseWriteAccess();
+            }
 
             OnFrameCopied();
         }
@@ -175,18 +183,40 @@ namespace Donutz_VR_HUD.Sources
 
             using (sourceTexture)
             {
-                _context.CopyResource(
-                    new ComPtr<ID3D11Resource>((ID3D11Resource*)_texture.Handle),
-                    new ComPtr<ID3D11Resource>((ID3D11Resource*)sourceTexture.Handle));
+                if (!TryAcquireWriteAccess())
+                {
+                    return;
+                }
+
+                try
+                {
+                    _context.CopyResource(
+                        new ComPtr<ID3D11Resource>((ID3D11Resource*)_texture.Handle),
+                        new ComPtr<ID3D11Resource>((ID3D11Resource*)sourceTexture.Handle));
+                }
+                finally
+                {
+                    ReleaseWriteAccess();
+                }
             }
 
-            // Ensure the GPU-to-GPU copy is actually submitted before the
-            // native OpenXR layer (a different process) opens the shared
-            // handle and copies from it - otherwise it can read stale/empty
-            // data even though our copy above "succeeded".
-            _context.Flush();
-
             OnFrameCopied();
+        }
+
+        private bool TryAcquireWriteAccess()
+        {
+            const int waitTimeout = 258;
+            var result = _keyedMutex.AcquireSync(0, 0);
+            if (result == 0) return true;
+            if (result == waitTimeout) return false;
+            throw new InvalidOperationException($"Dashboard texture mutex acquire failed: 0x{result:X8}.");
+        }
+
+        private void ReleaseWriteAccess()
+        {
+            _context.Flush();
+            _keyedMutex.ReleaseSync(0).ThrowOnError();
+            _context.Flush();
         }
 
         private unsafe void CreateDeviceAndTexture()
@@ -228,13 +258,16 @@ namespace Donutz_VR_HUD.Sources
                 // can be opened by the native OpenXR layer running inside
                 // the host application's (e.g. iRacing.exe) separate
                 // process, via IDXGIResource1::CreateSharedHandle /
-                // ID3D11Device1::OpenSharedResource1.
-                MiscFlags = (uint)(ResourceMiscFlag.Shared | ResourceMiscFlag.SharedNthandle)
+                // ID3D11Device1::OpenSharedResource1. A keyed mutex keeps
+                // the native reader from sampling a frame while CEF updates it.
+                // D3D11 requires keyed-mutex resources to omit the legacy SHARED flag.
+                MiscFlags = (uint)ResourceMiscFlag.SharedNthandle | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
             };
 
             ComPtr<ID3D11Texture2D> texture = default;
             _device.CreateTexture2D(in textureDesc, null, ref texture).ThrowOnError();
             _texture = texture;
+            _keyedMutex = _texture.QueryInterface<IDXGIKeyedMutex>();
 
             CreateSharedHandle();
         }
@@ -307,6 +340,11 @@ namespace Donutz_VR_HUD.Sources
             {
                 CloseHandle(_sharedHandle);
                 _sharedHandle = IntPtr.Zero;
+            }
+
+            if (_keyedMutex.Handle is not null)
+            {
+                _keyedMutex.Dispose();
             }
 
             if (_texture.Handle is not null)

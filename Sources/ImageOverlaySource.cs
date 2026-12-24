@@ -70,6 +70,38 @@ namespace Donutz_VR_HUD.Sources
             PushFrame();
         }
 
+        internal void Start(Bitmap bitmap)
+        {
+            _width = bitmap.Width;
+            _height = bitmap.Height;
+            _pixels = new byte[checked(_width * _height * 4)];
+            CopyPixels(bitmap);
+            CreateDeviceAndTexture();
+            PushFrame();
+        }
+
+        internal void Update(Bitmap bitmap)
+        {
+            if (bitmap.Width != _width || bitmap.Height != _height)
+                throw new ArgumentException("Bitmap dimensions must match the shared texture.", nameof(bitmap));
+            CopyPixels(bitmap);
+            PushFrame();
+        }
+
+        private void CopyPixels(Bitmap bitmap)
+        {
+            var data = bitmap.LockBits(new Rectangle(0, 0, _width, _height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            try
+            {
+                for (int y = 0; y < _height; y++)
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), _pixels!, y * _width * 4, _width * 4);
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+        }
+
         private void LoadPixels(string imagePath)
         {
             // Load into a byte buffer up-front so the file handle isn't kept

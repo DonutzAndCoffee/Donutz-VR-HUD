@@ -51,6 +51,7 @@ namespace
 
 	std::mutex g_stateMutex;
 	std::unordered_map<GuidKey, IpcServer::PanelState, GuidKeyHash> g_panels;
+	std::unordered_map<GuidKey, std::chrono::steady_clock::time_point, GuidKeyHash> g_transientPanelHeartbeats;
 	std::atomic<bool> g_recenterRequested{ false };
 	std::atomic<bool> g_editModeActive{ false };
 	IpcServer::LedColors g_ledColors{};
@@ -58,6 +59,9 @@ namespace
 	std::mutex g_motionMutex;
 	IpcServer::MotionTelemetry g_motionTelemetry{};
 	std::chrono::steady_clock::time_point g_motionUpdated{};
+	std::mutex g_timingMutex;
+	IpcServer::FrameTimingPayload g_frameTiming{};
+	std::chrono::steady_clock::time_point g_timingUpdated{};
 
 	// Outgoing (server -> client) message queue, drained by ServerLoop's
 	// per-connection loop right after each read attempt. A dedicated write
@@ -161,11 +165,13 @@ namespace
 		it->second.frameWidth = payload.width;
 		it->second.frameHeight = payload.height;
 		it->second.hasFrame = true;
+		++it->second.frameSequence;
 	}
 
 	void HandleRemovePanel(const IpcServer::RemovePanelPayload& payload)
 	{
 		std::lock_guard<std::mutex> lock(g_stateMutex);
+		g_transientPanelHeartbeats.erase(ToKey(payload.panelId));
 		g_panels.erase(ToKey(payload.panelId));
 	}
 
@@ -199,6 +205,16 @@ namespace
 			break;
 		case IpcServer::MessageType::Recenter:
 			g_recenterRequested = true;
+			break;
+		case IpcServer::MessageType::TransientPanelHeartbeat:
+			if (payload.size() == sizeof(IpcServer::PanelIdBytes))
+			{
+				IpcServer::PanelIdBytes id;
+				std::memcpy(&id, payload.data(), sizeof(id));
+				std::lock_guard<std::mutex> lock(g_stateMutex);
+				g_transientPanelHeartbeats[ToKey(id)] = std::chrono::steady_clock::now();
+			}
+			else Logging::Log("IpcServer: invalid transient panel heartbeat payload size.");
 			break;
 		case IpcServer::MessageType::SetVisorParams:
 			Logging::Log("IpcServer: SetVisorParams message, payload=" + std::to_string(payload.size()) +
@@ -324,6 +340,19 @@ namespace
 			}
 			else Logging::Log("IpcServer: invalid motion telemetry payload size.");
 			break;
+		case IpcServer::MessageType::RequestFrameTiming:
+			if (payload.empty())
+			{
+				IpcServer::FrameTimingPayload timing{};
+				{
+					std::lock_guard<std::mutex> lock(g_timingMutex);
+					if (std::chrono::steady_clock::now() - g_timingUpdated < std::chrono::seconds(2)) timing = g_frameTiming;
+				}
+				if (!WriteMessage(IpcServer::MessageType::FrameTiming, &timing, sizeof(timing)))
+					Logging::Log("IpcServer: failed to send frame timing response.");
+			}
+			else Logging::Log("IpcServer: invalid frame timing request.");
+			break;
 		case IpcServer::MessageType::SetEditModeActive:
 			if (payload.size() >= sizeof(IpcServer::SetEditModeActivePayload))
 			{
@@ -407,6 +436,14 @@ namespace
 
 namespace IpcServer
 {
+	void PublishFrameTiming(float submissionIntervalMs, float layerElapsedMs)
+	{
+		std::unique_lock<std::mutex> lock(g_timingMutex, std::try_to_lock);
+		if (!lock.owns_lock()) return;
+		g_frameTiming = { submissionIntervalMs, layerElapsedMs };
+		g_timingUpdated = std::chrono::steady_clock::now();
+	}
+
 	void EnsureStarted()
 	{
 		bool expected = false;
@@ -458,8 +495,12 @@ namespace IpcServer
 		std::lock_guard<std::mutex> lock(g_stateMutex);
 		std::vector<PanelState> result;
 		result.reserve(g_panels.size());
+		const auto now = std::chrono::steady_clock::now();
 		for (const auto& [key, panel] : g_panels)
 		{
+			const auto heartbeat = g_transientPanelHeartbeats.find(key);
+			if (heartbeat != g_transientPanelHeartbeats.end() && now - heartbeat->second > std::chrono::seconds(1))
+				continue;
 			result.push_back(panel);
 		}
 		return result;

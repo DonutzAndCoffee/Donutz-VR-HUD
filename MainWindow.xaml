@@ -16,7 +16,8 @@
         <local:SourceTypeVisibilityConverter x:Key="SourceTypeVisibilityConverter"/>
         <local:InverseBooleanConverter x:Key="InverseBooleanConverter"/>
         <local:ActivePanelBorderBrushConverter x:Key="ActivePanelBorderBrushConverter"/>
-        <local:HexColorToBrushConverter x:Key="HexColorToBrushConverter"/>
+        <local:HexColorToBrushConverter x:Key="HexColorToBrushConverter"/>        
+        <local:InverseBooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter"/>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
     </Window.Resources>
     <Grid Margin="16">
@@ -145,11 +146,45 @@
              can mis-measure on the first layout pass and re-expand once
              the user interacts with/scrolls it); panels beyond that height
              simply scroll. -->
-        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer x:Name="PanelListScrollViewer" Grid.Row="2" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <Border x:Name="FixedSpotterPanel" BorderBrush="#9A7A45" BorderThickness="2" CornerRadius="4" Margin="0,0,0,8" Padding="8" Background="#343634">
+                    <Expander IsExpanded="False">
+                        <Expander.Header>
+                            <DockPanel>
+                                <TextBlock Text="iRacing Peripheral Spotter" FontWeight="Bold" Foreground="#F2C66D" VerticalAlignment="Center"/>
+                                <TextBlock Text="FIXED" DockPanel.Dock="Right" Foreground="#F2C66D" FontSize="10" FontWeight="Bold" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </Expander.Header>
+                        <StackPanel Margin="0,8,0,0">
+                            <CheckBox x:Name="SpotterEnabledCheckBox" Content="Enable peripheral spotter" Checked="SpotterSettings_Changed" Unchecked="SpotterSettings_Changed"/>
+                            <TextBlock Text="A soft head-locked shade indicates cars on either vehicle side. Requires live iRacing spotter telemetry; not a substitute for checking your surroundings." TextWrapping="Wrap" Margin="0,4,0,6"/>
+                            <WrapPanel Margin="0,0,0,4">
+                                <Button Content="Choose color" Click="SpotterColor_Click" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="SpotterColorText" VerticalAlignment="Center"/>
+                            </WrapPanel>
+                            <TextBlock Text="Intensity"/>
+                            <Slider x:Name="SpotterOpacitySlider" Minimum="0.05" Maximum="0.8" Value="0.35" ValueChanged="SpotterSettings_Changed"/>
+                            <TextBlock Text="Gradient width"/>
+                            <Slider x:Name="SpotterWidthSlider" Minimum="0.25" Maximum="0.8" Value="0.55" ValueChanged="SpotterSettings_Changed"/>
+                            <CheckBox x:Name="SpotterPreviewCheckBox" Content="Preview both sides in VR" Checked="SpotterSettings_Changed" Unchecked="SpotterSettings_Changed" Margin="0,4,0,0"/>
+                            <TextBlock x:Name="SpotterStatusText" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                        </StackPanel>
+                    </Expander>
+                </Border>
             <ItemsControl x:Name="PanelsItemsControl">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate DataType="{x:Type models:OverlayPanel}">
-                        <Border BorderThickness="2" CornerRadius="4" Margin="0,0,0,8" Padding="8">
+                        <Border BorderThickness="2" CornerRadius="4" Margin="0,0,0,8" Padding="8" Background="#343634">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsFixed}" Value="True">
+                                            <Setter Property="BorderBrush" Value="#9A7A45"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
                             <Border.BorderBrush>
                                 <MultiBinding Converter="{StaticResource ActivePanelBorderBrushConverter}">
                                     <Binding Path="."/>
@@ -164,21 +199,31 @@
                                             <CheckBox Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Lock]}" IsChecked="{Binding IsLocked}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                                             <CheckBox Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Active]}" IsChecked="{Binding IsEnabled}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                                             <TextBox Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Width="140" Margin="0,0,12,0"/>
+                                            <TextBlock Text="FIXED" Visibility="{Binding IsFixed, Converter={StaticResource BooleanToVisibilityConverter}}" Foreground="#F2C66D" FontSize="10" FontWeight="Bold" VerticalAlignment="Center"/>
                                         </DockPanel>
                                     </Expander.Header>
                                     <StackPanel Margin="0,8,0,0">
                                         <DockPanel Margin="0,0,0,8">
-                                            <Button DockPanel.Dock="Right" Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Remove]}" Click="RemovePanelButton_Click" Tag="{Binding}"/>
+                                            <Button DockPanel.Dock="Right" Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Remove]}" Click="RemovePanelButton_Click" Tag="{Binding}" Visibility="{Binding IsFixed, Converter={StaticResource InverseBooleanToVisibilityConverter}}"/>
                                         </DockPanel>
+                                        <CheckBox Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.OnlyShowInCar]}"
+                                                  ToolTip="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.OnlyShowInCarHelp]}"
+                                                  IsChecked="{Binding OnlyShowInCar}" Margin="0,0,0,8"
+                                                  Visibility="{Binding SourceType, Converter={StaticResource SourceTypeVisibilityConverter}, ConverterParameter=!Visor}"/>
 
-                                        <StackPanel Orientation="Horizontal">
+                                        <WrapPanel Visibility="{Binding IsFixed, Converter={StaticResource InverseBooleanToVisibilityConverter}}">
                                     <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.Window]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=WindowCapture}" GroupName="{Binding Id}" Margin="0,0,12,0"/>
                                     <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.WebDashboard]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=WebDashboard}" GroupName="{Binding Id}" Margin="0,0,12,0"/>
                                     <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.TestPattern]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=TestPattern}" GroupName="{Binding Id}" Margin="0,0,12,0"/>
                                     <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.Image]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=Image}" GroupName="{Binding Id}" Margin="0,0,12,0"/>
-                                    <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.Visor]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=Visor}" GroupName="{Binding Id}"/>
-                                </StackPanel>
+                                    <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.Visor]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=Visor}" GroupName="{Binding Id}" Margin="0,0,12,0"/>
+                                    <RadioButton Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.Source.System]}" IsChecked="{Binding SourceType, Converter={StaticResource SourceTypeConverter}, ConverterParameter=System}" GroupName="{Binding Id}"/>
+                                </WrapPanel>
 
+                                <StackPanel Visibility="{Binding SourceType, Converter={StaticResource SourceTypeVisibilityConverter}, ConverterParameter=System}">
+                                    <TextBlock Text="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.System.Help]}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <CheckBox Content="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.System.FrameTiming]}" ToolTip="{Binding Source={x:Static local:Localization.Instance}, Path=[Panel.System.FrameTimingHelp]}" IsChecked="{Binding SystemShowFrameTiming}" Margin="0,4,0,0"/>
+                                </StackPanel>
                                 <Grid Margin="0,4,0,0">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
@@ -770,6 +815,7 @@
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
+            </StackPanel>
         </ScrollViewer>
             </Grid>
         </Border>
@@ -813,7 +859,7 @@
              collapsed Expander to keep the main window focused on the
              panels/profiles that are used day to day. -->
         <Popup x:Name="GlobalSettingsPopup" PlacementTarget="{Binding ElementName=SettingsToggleButton}" Placement="Right"
-               StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+               StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade" Closed="GlobalSettingsPopup_Closed">
             <Border Background="{DynamicResource ApplicationBackgroundBrush}" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                     BorderThickness="1" CornerRadius="4" Padding="8" Margin="8,0,0,0">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="700" MaxWidth="480">

@@ -14,7 +14,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-	constexpr int kInterval = 30;      // frames between probes
+	constexpr int kInterval = 30;      // minimum frames between probes
 	constexpr uint8_t kAlphaThreshold = 16;
 
 	struct Entry
@@ -24,7 +24,8 @@ namespace
 		UINT height = 0;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		bool pending = false;
-		int frame = 0;
+		bool dirty = true;
+		int framesSinceProbe = kInterval;
 		ContentBounds::Rect rect;
 	};
 
@@ -56,18 +57,48 @@ namespace
 			return; // still drawing (or failed) - retry next frame
 		}
 
-		int minX = static_cast<int>(e.width), minY = static_cast<int>(e.height), maxX = -1, maxY = -1;
-		for (UINT y = 0; y < e.height; ++y)
-		{
-			const auto* row = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
-			for (UINT x = 0; x < e.width; ++x)
+		// Bounding box of all pixels above the alpha threshold. Only the
+		// transparent margins are scanned: rows from the top and bottom until
+		// the first one with content, then each row inwards from both sides.
+		const int width = static_cast<int>(e.width), height = static_cast<int>(e.height);
+		const auto alphaRow = [&](int y) {
+			return static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch + 3;
+		};
+		const auto rowHasContent = [&](int y) {
+			const uint8_t* alpha = alphaRow(y);
+			for (int x = 0; x < width; ++x)
 			{
-				if (row[x * 4 + 3] > kAlphaThreshold)
+				if (alpha[x * 4] > kAlphaThreshold) return true;
+			}
+			return false;
+		};
+		int minX = width, minY = height, maxX = -1, maxY = -1;
+		int top = 0;
+		while (top < height && !rowHasContent(top)) ++top;
+		if (top < height)
+		{
+			int bottom = height - 1;
+			while (bottom > top && !rowHasContent(bottom)) --bottom;
+			minY = top;
+			maxY = bottom;
+			for (int y = top; y <= bottom; ++y)
+			{
+				const uint8_t* alpha = alphaRow(y);
+				for (int x = 0; x < minX; ++x)
 				{
-					minX = std::min(minX, static_cast<int>(x));
-					maxX = std::max(maxX, static_cast<int>(x));
-					minY = std::min(minY, static_cast<int>(y));
-					maxY = std::max(maxY, static_cast<int>(y));
+					if (alpha[x * 4] > kAlphaThreshold)
+					{
+						minX = x;
+						break;
+					}
+				}
+				for (int x = width - 1; x > maxX; --x)
+				{
+					if (alpha[x * 4] > kAlphaThreshold)
+					{
+						maxX = x;
+						break;
+					}
 				}
 			}
 		}
@@ -97,7 +128,8 @@ namespace
 
 namespace ContentBounds
 {
-	void Update(const std::string& key, ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source)
+	void Update(const std::string& key, ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source,
+		bool contentChanged)
 	{
 		if (device == nullptr || context == nullptr || source == nullptr)
 		{
@@ -106,15 +138,22 @@ namespace ContentBounds
 
 		std::lock_guard<std::mutex> lock(g_mutex);
 		Entry& e = g_entries[key];
+		e.dirty = e.dirty || contentChanged;
+		if (e.framesSinceProbe < kInterval)
+		{
+			++e.framesSinceProbe;
+		}
 
 		if (e.pending && e.staging)
 		{
 			TryRead(key, e, context);
 		}
-		if (e.pending || (e.frame++ % kInterval) != 0)
+		if (e.pending || !e.dirty || e.framesSinceProbe < kInterval)
 		{
 			return;
 		}
+		e.dirty = false;
+		e.framesSinceProbe = 0;
 
 		D3D11_TEXTURE2D_DESC desc{};
 		source->GetDesc(&desc);

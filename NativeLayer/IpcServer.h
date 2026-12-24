@@ -49,14 +49,24 @@ namespace IpcServer
 		SetHousingLeds = 9,
 		UpdateLedColors = 10,
 		SetMotionTelemetry = 11,
+		TransientPanelHeartbeat = 12,
+		RequestFrameTiming = 13,
 
 		// Server -> client.
 		PanelTransformUpdated = 100,
 		ControllerNudgeAction = 101,
 		ControllerGrabStarted = 102,
+		FrameTiming = 103,
 	};
 
 #pragma pack(push, 1)
+	struct FrameTimingPayload
+	{
+		float submissionIntervalMs;
+		float layerElapsedMs;
+	};
+	static_assert(sizeof(FrameTimingPayload) == 8, "Frame timing IPC layout mismatch");
+
 	struct PanelIdBytes
 	{
 		uint8_t bytes[16];
@@ -292,6 +302,10 @@ namespace IpcServer
 		int32_t frameWidth = 0;
 		int32_t frameHeight = 0;
 		bool hasFrame = false;
+		// Incremented for every UpdateFrame message, i.e. each time the
+		// source wrote new content into the shared texture. xrEndFrame only
+		// copies the texture into its swapchain when this has changed.
+		uint64_t frameSequence = 0;
 		// Set via SetVisorParams: panel is rendered as the procedural
 		// helmet visor (VisorRenderer.cpp) instead of a quad.
 		bool isVisor = false;
@@ -327,6 +341,9 @@ namespace IpcServer
 	// detaches the thread so its std::thread destructor doesn't call
 	// std::terminate()/abort() for a still-joinable thread.
 	void DetachForProcessExit();
+
+	// Best-effort publish; never waits on the IPC thread from the render thread.
+	void PublishFrameTiming(float submissionIntervalMs, float layerElapsedMs);
 
 	// Returns a snapshot copy of all currently known panels (thread-safe).
 	// Used by HookedFunctions.cpp once per frame.

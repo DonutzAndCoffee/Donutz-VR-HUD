@@ -46,6 +46,13 @@ namespace Test
 	int endCalls = 0;
 	int failAcquire = -1;
 	int creates = 0;
+	// Like a continuously updating source: every frame carries new display content.
+	bool newContentEachFrame = true;
+	int sourceAcquires = 0;
+	int plainAcquires = 0;
+	int contentBoundsUpdates = 0;
+	// Images per swapchain created from now on (a real runtime hands out several).
+	uint32_t ringSize = 1;
 	int checkedFrames = 0;
 	size_t rayChecks = 0;
 	size_t displayChecks = 0;
@@ -55,7 +62,10 @@ namespace Test
 
 	struct Swapchain
 	{
+		// The image acquired last, i.e. the one a compositor shows after its release.
 		ComPtr<ID3D11Texture2D> texture;
+		std::vector<ComPtr<ID3D11Texture2D>> images;
+		uint32_t next = 0;
 		int state = 0;
 		int viewIndex = -1;
 		bool source = false;
@@ -154,7 +164,13 @@ namespace Test
 				if (!pair.second.source && !pair.second.depth) ++colors;
 			chain.viewIndex = colors % 2;
 		}
-		Require(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &chain.texture)), "Runtime texture creation failed");
+		for (uint32_t i = 0; i < ringSize; ++i)
+		{
+			ComPtr<ID3D11Texture2D> image;
+			Require(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &image)), "Runtime texture creation failed");
+			chain.images.push_back(image);
+		}
+		chain.texture = chain.images.front();
 		*handle = reinterpret_cast<XrSwapchain>(nextHandle++);
 		swapchains.emplace(*handle, std::move(chain));
 		++creates;
@@ -171,8 +187,10 @@ namespace Test
 	XRAPI_ATTR XrResult XRAPI_CALL Enumerate(XrSwapchain handle, uint32_t capacity, uint32_t* count,
 		XrSwapchainImageBaseHeader* images)
 	{
-		*count = 1;
-		if (capacity > 0) reinterpret_cast<XrSwapchainImageD3D11KHR*>(images)->texture = swapchains.at(handle).texture.Get();
+		const auto& chain = swapchains.at(handle);
+		*count = static_cast<uint32_t>(chain.images.size());
+		for (uint32_t i = 0; i < capacity && i < *count; ++i)
+			reinterpret_cast<XrSwapchainImageD3D11KHR*>(images)[i].texture = chain.images[i].Get();
 		return XR_SUCCESS;
 	}
 
@@ -189,7 +207,11 @@ namespace Test
 		if (!chain.source && !chain.depth && chain.viewIndex == failAcquire) return XR_ERROR_RUNTIME_FAILURE;
 		Require(chain.state == 0, "Image acquired twice");
 		chain.state = 1;
-		*index = 0;
+		if (chain.source) ++sourceAcquires;
+		else if (!chain.depth) ++plainAcquires;
+		*index = chain.next;
+		chain.texture = chain.images[chain.next];
+		chain.next = (chain.next + 1) % static_cast<uint32_t>(chain.images.size());
 		return XR_SUCCESS;
 	}
 
@@ -727,6 +749,7 @@ namespace Test
 
 namespace Logging
 {
+	bool IsEnabled(LogLevel) { return true; }
 	void Log(LogLevel level, const std::string& message)
 	{
 		Test::logs.push_back(message);
@@ -736,14 +759,19 @@ namespace Logging
 namespace IpcServer
 {
 	void EnsureStarted() {}
-	std::vector<PanelState> GetPanelsSnapshot() { return Test::panels; }
+	std::vector<PanelState> GetPanelsSnapshot()
+	{
+		if (Test::newContentEachFrame)
+			for (auto& panel : Test::panels) ++panel.frameSequence;
+		return Test::panels;
+	}
 	bool ConsumeRecenterRequested() { return false; }
 	LedColors GetLedColors() { return {}; }
 	MotionTelemetry GetMotionTelemetry() { return {}; }
 }
 namespace ContentBounds
 {
-	void Update(const std::string&, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*) {}
+	void Update(const std::string&, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, bool) { ++Test::contentBoundsUpdates; }
 	Rect Get(const std::string&) { return Test::bounds; }
 	void Reset() {}
 }
@@ -828,6 +856,16 @@ int main()
 		const int firstCreates = creates;
 		Frame();
 		Require(creates == firstCreates, "Unchanged frame recreated swapchains");
+		// Without new display content the dashboard swapchain stays untouched, while the
+		// housing (checked per texel in End) keeps rendering from its cached display snapshot.
+		newContentEachFrame = false;
+		const int idleAcquires = sourceAcquires;
+		for (int i = 0; i < 10; ++i) Frame();
+		Require(sourceAcquires == idleAcquires, "Unchanged display content re-acquired the dashboard swapchain");
+		++panels[0].frameSequence;
+		Frame();
+		Require(sourceAcquires == idleAcquires + 1, "New display content was not copied");
+		newContentEachFrame = true;
 		for (float yaw : { 35.0f, 90.0f, 180.0f })
 		{
 			panels[0].rotationDegY = yaw;
@@ -869,6 +907,36 @@ int main()
 		Frame();
 		head = Pose(XMMatrixRotationY(-0.15f) * XMMatrixTranslation(-0.06f, -0.02f, 0.07f));
 		Frame();
+		const auto originalPanels = panels;
+		const auto originalHead = head;
+		panels[0] = panel;
+		panels[0].panelId.bytes[0] = 1;
+		panels[0].headLocked = false;
+		panels[0].positionX = -0.2f;
+		panels[1] = panels[0];
+		panels[1].panelId.bytes[0] = 2;
+		panels[1].positionX = 0.2f;
+		const auto lastOrderLog = [&]() -> std::string {
+			for (auto it = logs.rbegin(); it != logs.rend(); ++it)
+				if (it->find("Hook_xrEndFrame: stereo candidate order changed") == 0) return *it;
+			return {};
+		};
+		head = Pose(XMMatrixTranslation(-0.15f, 0, 0));
+		Frame();
+		const std::string leftOrder = lastOrderLog();
+		const std::string firstId = "panel=01000000000000000000000000000000";
+		const std::string secondId = "panel=02000000000000000000000000000000";
+		Require(leftOrder.find(secondId) < leftOrder.find(firstId) && leftOrder.find(firstId) != std::string::npos,
+			"Stereo diagnostic did not identify far-to-near order");
+		head = Pose(XMMatrixTranslation(0.15f, 0, 0));
+		Frame();
+		const std::string rightOrder = lastOrderLog();
+		Require(rightOrder.find(firstId) < rightOrder.find(secondId) && rightOrder.find(secondId) != std::string::npos,
+			"Stereo diagnostic did not report the reversed order");
+		Require(rightOrder.find("position=(") != std::string::npos && rightOrder.find(" left=") != std::string::npos &&
+			rightOrder.find(" right=") != std::string::npos, "Stereo diagnostic lacks pose or swapchain identity");
+		panels = originalPanels;
+		head = originalHead;
 		expectScene = false;
 		failAcquire = 1;
 		Frame();
@@ -986,6 +1054,195 @@ int main()
 		rejectFrame = true;
 		Frame();
 		rejectFrame = false;
+
+		// A plain dashboard reads a named shared texture, as written by the app's sources.
+		// The texture stays open. Each new frame is written into every image of the
+		// swapchain, one per frame, and once more after a pause; all other frames must
+		// leave the swapchain alone.
+		budgetFrame = false;
+		controllersVisible = false;
+		expectScene = false;
+		newContentEachFrame = false;
+		ringSize = 3;
+		constexpr int kSharedW = 64, kSharedH = 48;
+		struct SharedSource
+		{
+			std::wstring name;
+			ComPtr<ID3D11Texture2D> texture;
+			HANDLE handle = nullptr;
+		};
+		const auto createShared = [&](int index) {
+			SharedSource source;
+			source.name = L"Local\\DonutzVrHudTest_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(index);
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = kSharedW;
+			desc.Height = kSharedH;
+			desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+			desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+			Require(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &source.texture)), "Shared source texture creation failed");
+			ComPtr<IDXGIResource1> resource;
+			Require(SUCCEEDED(source.texture.As(&resource)) && SUCCEEDED(resource->CreateSharedHandle(nullptr,
+				DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, source.name.c_str(), &source.handle)),
+				"Shared handle creation failed");
+			return source;
+		};
+		const auto fill = [&](const SharedSource& source, uint32_t color) {
+			const std::vector<uint32_t> pixels(kSharedW * kSharedH, color);
+			context->UpdateSubresource(source.texture.Get(), 0, nullptr, pixels.data(), kSharedW * 4, 0);
+		};
+		SharedSource sharedA = createShared(0), sharedB = createShared(1);
+		IpcServer::PanelState sharedPanel{};
+		sharedPanel.enabled = sharedPanel.hasFrame = true;
+		sharedPanel.panelId.bytes[0] = 40;
+		sharedPanel.positionZ = -0.8f;
+		sharedPanel.widthMeters = 0.4f;
+		sharedPanel.heightMeters = 0.3f;
+		sharedPanel.frameWidth = kSharedW;
+		sharedPanel.frameHeight = kSharedH;
+		sharedPanel.sharedHandleName = sharedA.name;
+		sharedPanel.frameSequence = 1;
+		panels = { sharedPanel };
+		const std::string sharedKey = GuidToKey(sharedPanel.panelId);
+		const auto shown = [&]() {
+			return Read(swapchains.at(g_panelSwapchains.at(sharedKey).swapchain).texture.Get())[kSharedW * kSharedH / 2];
+		};
+		const auto everyImageShows = [&](uint32_t color) {
+			const auto& images = swapchains.at(g_panelSwapchains.at(sharedKey).swapchain).images;
+			return images.size() == 3 && std::all_of(images.begin(), images.end(), [&](const ComPtr<ID3D11Texture2D>& image) {
+				return Read(image.Get())[kSharedW * kSharedH / 2] == color; });
+		};
+		fill(sharedA, 0xff102030);
+		const int sharedAcquires = plainAcquires;
+		Frame();
+		Require(plainAcquires == sharedAcquires + 1 && shown() == 0xff102030,
+			"New shared frame was not copied into the dashboard swapchain");
+		ID3D11Texture2D* const opened = g_panelSwapchains.at(sharedKey).sharedTexture.Get();
+		Require(opened != nullptr, "Shared texture was not kept open");
+		// Content that lands after the source's notification is picked up on the next frame.
+		fill(sharedA, 0xff405060);
+		Frame();
+		Require(plainAcquires == sharedAcquires + 2 && shown() == 0xff405060,
+			"Content that landed after the notification was not picked up on the next frame");
+		Frame();
+		Require(plainAcquires == sharedAcquires + 3, "New frame was not written into every swapchain image");
+		for (uint32_t i = 1; i < kLateRefreshFrames; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 3, "Dashboard swapchain was rewritten without new content");
+		for (int i = 0; i < 3; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 6 && everyImageShows(0xff405060),
+			"Late refresh did not bring every swapchain image up to date");
+		for (int i = 0; i < 20; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 6, "Late refresh was repeated");
+		fill(sharedA, 0xff708090);
+		++panels[0].frameSequence;
+		for (int i = 0; i < 3; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 9 && everyImageShows(0xff708090),
+			"Next shared frame did not reach every swapchain image");
+		Require(g_panelSwapchains.at(sharedKey).sharedTexture.Get() == opened, "Shared texture was reopened for an unchanged name");
+		for (int i = 0; i < 5; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 9, "Dashboard swapchain was rewritten between two frames");
+		// A frame that arrives while the previous one is still being distributed restarts the pass.
+		fill(sharedA, 0xff112233);
+		++panels[0].frameSequence;
+		Frame();
+		fill(sharedA, 0xff445566);
+		++panels[0].frameSequence;
+		for (int i = 0; i < 6; ++i) Frame();
+		Require(plainAcquires == sharedAcquires + 13 && everyImageShows(0xff445566),
+			"A frame arriving during a pass did not reach every swapchain image");
+		// A restarted source announces a new texture name.
+		fill(sharedB, 0xffa0b0c0);
+		panels[0].sharedHandleName = sharedB.name;
+		++panels[0].frameSequence;
+		Frame();
+		Require(plainAcquires == sharedAcquires + 14 && shown() == 0xffa0b0c0, "Renamed shared texture was not reopened and copied");
+		// A panel that is no longer drawn releases its shared texture and copies again when it returns.
+		const IpcServer::PanelState removedPanel = panels[0];
+		panels.clear();
+		Frame();
+		Require(!g_panelSwapchains.at(sharedKey).sharedTexture, "Shared texture of a removed panel was kept open");
+		fill(sharedB, 0xffd0e0f0);
+		panels = { removedPanel };
+		Frame();
+		Require(plainAcquires == sharedAcquires + 15 && shown() == 0xffd0e0f0, "Returning panel did not copy its shared texture again");
+		Require(contentBoundsUpdates == 0, "Content bounds were probed for a panel without housing");
+		panels.clear();
+		Frame();
+		CloseHandle(sharedA.handle);
+		CloseHandle(sharedB.handle);
+
+		// Use a second device as the browser producer and a keyed NT handle.
+		ComPtr<ID3D11Device> writerDevice;
+		ComPtr<ID3D11DeviceContext> writerContext;
+		Require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+			D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+			&writerDevice, nullptr, &writerContext)), "Writer device creation failed");
+		D3D11_TEXTURE2D_DESC keyedDesc{};
+		keyedDesc.Width = kSharedW;
+		keyedDesc.Height = kSharedH;
+		keyedDesc.MipLevels = keyedDesc.ArraySize = keyedDesc.SampleDesc.Count = 1;
+		keyedDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		keyedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		keyedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+		ComPtr<ID3D11Texture2D> keyedTexture;
+		ComPtr<IDXGIKeyedMutex> writerMutex;
+		ComPtr<IDXGIResource1> keyedResource;
+		Require(SUCCEEDED(writerDevice->CreateTexture2D(&keyedDesc, nullptr, &keyedTexture)) &&
+			SUCCEEDED(keyedTexture.As(&writerMutex)) && SUCCEEDED(keyedTexture.As(&keyedResource)),
+			"Keyed source creation failed");
+		const std::wstring keyedName = L"Local\\DonutzVrHudKeyedTest_" + std::to_wstring(GetCurrentProcessId());
+		HANDLE keyedHandle = nullptr;
+		Require(SUCCEEDED(keyedResource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+			keyedName.c_str(), &keyedHandle)), "Keyed handle creation failed");
+		const auto keyedFill = [&](uint32_t color) {
+			const std::vector<uint32_t> pixels(kSharedW * kSharedH, color);
+			writerContext->UpdateSubresource(keyedTexture.Get(), 0, nullptr, pixels.data(), kSharedW * 4, 0);
+		};
+		Require(writerMutex->AcquireSync(0, 0) == S_OK, "Initial keyed writer acquire failed");
+		keyedFill(0xff123456);
+		Require(writerMutex->ReleaseSync(0) == S_OK, "Initial keyed writer release failed");
+		writerContext->Flush();
+		sharedPanel.panelId.bytes[0] = 41;
+		sharedPanel.sharedHandleName = keyedName;
+		sharedPanel.frameSequence = 1;
+		panels = { sharedPanel };
+		const std::string keyedKey = GuidToKey(sharedPanel.panelId);
+		const auto keyedShown = [&]() {
+			return Read(swapchains.at(g_panelSwapchains.at(keyedKey).swapchain).texture.Get())[kSharedW * kSharedH / 2];
+		};
+		for (int i = 0; i < 3; ++i)
+		{
+			Frame();
+			Require(keyedShown() == 0xff123456, "Repeated keyed read showed a stale swapchain image");
+		}
+		D3D11_TEXTURE2D_DESC openedDesc{};
+		g_panelSwapchains.at(keyedKey).sharedTexture->GetDesc(&openedDesc);
+		Require((openedDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0,
+			"Opened texture does not expose the keyed-mutex flag used by preview");
+		Require(writerMutex->AcquireSync(0, 0) == S_OK, "Keyed writer could not reacquire after reader");
+		keyedFill(0xffabcdef);
+		++panels[0].frameSequence;
+		for (int i = 0; i < 4; ++i)
+		{
+			Frame();
+			Require(keyedShown() == 0xff123456, "Busy keyed texture exposed an uninitialized or stale image");
+		}
+		Require(g_panelSwapchains.at(keyedKey).copiedSequence == 1, "Busy texture was marked as a new frame");
+		Require(writerMutex->ReleaseSync(0) == S_OK, "Keyed writer release failed");
+		writerContext->Flush();
+		for (int i = 0; i < 3; ++i)
+		{
+			Frame();
+			Require(keyedShown() == 0xffabcdef, "New keyed frame was not propagated to the swapchain");
+		}
+		Require(g_panelSwapchains.at(keyedKey).copiedSequence == 2, "New keyed frame was not recorded");
+		panels.clear();
+		Frame();
+		CloseHandle(keyedHandle);
+		ringSize = 1;
+		newContentEachFrame = true;
+
 		Require(rayChecks > 40000 && displayChecks > 20000 && emptyChecks > 60000, "Insufficient geometry/display verification");
 		HousingRenderer::PruneMeshes({});
 		HousingRenderer::Reset();
@@ -1010,7 +1267,8 @@ int main()
 			"head-facing and display-plane eye quads, 90/180-degree views, canted eyes, moving head, LOCAL/VIEW spaces, cropped content, typeless color, "
 			"Round/Flat/Round profile changes, edit-mode and stereo layer budgeting, far-to-near order, "
 			"stable full-resolution dashboard, independent scale, mixed stable/stereo modes, mode switching, "
-			"single end-frame call, owned snapshots, failure fallback, image lifetime, stable swapchains, clean D3D11 debug layer\n";
+			"single end-frame call, owned snapshots, failure fallback, image lifetime, stable swapchains, "
+			"dashboard swapchains written only for new content (cached shared texture, every swapchain image, late refresh), clean D3D11 debug layer\n";
 		return 0;
 	}
 	catch (const std::exception& error)

@@ -5,9 +5,9 @@
 
 // Detects the visible (non-transparent) content rectangle of a panel frame,
 // e.g. a SimHub overlay that only draws in part of its surface. Uses an
-// asynchronous staging readback of the alpha channel every few frames so
-// the housing can automatically wrap the actual content instead of the
-// full quad.
+// asynchronous staging readback of the alpha channel, at most every few
+// frames and only after the content changed, so the housing can
+// automatically wrap the actual content instead of the full quad.
 namespace ContentBounds
 {
 	struct Rect
@@ -17,7 +17,10 @@ namespace ContentBounds
 		bool valid = false;
 	};
 
-	void Update(const std::string& key, ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source);
+	// Call once per frame. contentChanged marks frames in which the source
+	// received new content; unchanged content is not probed again.
+	void Update(const std::string& key, ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source,
+		bool contentChanged);
 	Rect Get(const std::string& key);
 	void Reset();
 }
