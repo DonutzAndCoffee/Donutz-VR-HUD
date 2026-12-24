@@ -51,15 +51,25 @@ namespace IpcServer
 		SetMotionTelemetry = 11,
 		TransientPanelHeartbeat = 12,
 		RequestFrameTiming = 13,
+		RequestPerformance = 14,
 
 		// Server -> client.
 		PanelTransformUpdated = 100,
 		ControllerNudgeAction = 101,
 		ControllerGrabStarted = 102,
 		FrameTiming = 103,
+		Performance = 104,
 	};
 
 #pragma pack(push, 1)
+	struct PerformancePayload
+	{
+		float cpuMs = -1;
+		float gpuMs = -1;
+		float budgetMs = 0;
+	};
+	static_assert(sizeof(PerformancePayload) == 12, "Performance IPC layout mismatch");
+
 	struct FrameTimingPayload
 	{
 		float submissionIntervalMs;
@@ -344,6 +354,8 @@ namespace IpcServer
 
 	// Best-effort publish; never waits on the IPC thread from the render thread.
 	void PublishFrameTiming(float submissionIntervalMs, float layerElapsedMs);
+	void PublishPerformance(const PerformancePayload& payload);
+	bool IsPerformanceRequested();
 
 	// Returns a snapshot copy of all currently known panels (thread-safe).
 	// Used by HookedFunctions.cpp once per frame.

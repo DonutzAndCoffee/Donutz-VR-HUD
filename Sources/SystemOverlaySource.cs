@@ -4,8 +4,8 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
+using Donutz_VR_HUD.Models;
 using Donutz_VR_HUD.OpenXR;
-using Donutz_VR_HUD.Services;
 using NAudio.CoreAudioApi;
 
 namespace Donutz_VR_HUD.Sources
@@ -16,20 +16,22 @@ namespace Donutz_VR_HUD.Sources
 
         private readonly ImageOverlaySource _image = new();
         private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
-        private readonly bool _showFrameTiming;
+        private readonly bool _showHeadroom;
+        private readonly OverlayPanel _panel;
         private readonly Func<OverlayIpcClient?>? _client;
-        private readonly IRacingPerformanceMonitor _performance = new();
         private MicrophoneState? _state;
+        private double _lastAspect;
         private string? _lastError;
 
         public nint DevicePtr => _image.DevicePtr;
         public nint ContextPtr => _image.ContextPtr;
         public event Action<string, int, int>? FrameArrived;
 
-        public SystemOverlaySource(bool showFrameTiming = false, Func<OverlayIpcClient?>? client = null)
+        public SystemOverlaySource(OverlayPanel panel, Func<OverlayIpcClient?>? client = null)
         {
-            _showFrameTiming = showFrameTiming;
+            _panel = panel;
             _client = client;
+            _showHeadroom = panel.SystemShowFrameTiming;
             _image.FrameArrived += ForwardFrame;
             _timer.Tick += OnTick;
         }
@@ -37,9 +39,11 @@ namespace Donutz_VR_HUD.Sources
         public void Start()
         {
             var state = ReadMicrophoneState();
-            using var bitmap = DrawPanel(state, null, null);
+            var aspect = GetPanelAspect();
+            using var bitmap = DrawPanel(state, null, aspect);
             _image.Start(bitmap);
             _state = state;
+            _lastAspect = aspect;
             _timer.Start();
         }
 
@@ -48,14 +52,15 @@ namespace Donutz_VR_HUD.Sources
         private void OnTick(object? sender, EventArgs e)
         {
             var state = ReadMicrophoneState();
-            var client = _showFrameTiming ? _client?.Invoke() : null;
-            var timing = client?.LatestFrameTiming;
-            if (client?.IsConnected == true) client.RequestFrameTiming();
-            if (!_showFrameTiming && state == _state) return;
-            var performance = _showFrameTiming ? _performance.Poll(OverlayIpcClient.AppendAppLogEntry) : null;
-            using var bitmap = DrawPanel(state, timing, performance);
+            var aspect = GetPanelAspect();
+            if (!_showHeadroom && state == _state && aspect == _lastAspect) return;
+            var client = _showHeadroom ? _client?.Invoke() : null;
+            var performance = client?.LatestPerformance;
+            if (client?.IsConnected == true) client.RequestPerformance();
+            using var bitmap = DrawPanel(state, performance, aspect);
             _image.Update(bitmap);
             _state = state;
+            _lastAspect = aspect;
         }
 
         private MicrophoneState ReadMicrophoneState()
@@ -80,40 +85,67 @@ namespace Donutz_VR_HUD.Sources
             }
         }
 
-        internal static string FormatPerformance(IRacingPerformanceMonitor.Sample? sample)
+        private double GetPanelAspect()
         {
-            if (sample is not { } value) return "iR CPU FG spare --  GPU --\niR highest --";
-            var highest = Math.Max(value.Foreground, Math.Max(value.Background, value.Gpu));
-            var names = new List<string>();
-            if (highest - value.Foreground < 0.03f) names.Add("FG");
-            if (highest - value.Background < 0.03f) names.Add("BG");
-            if (highest - value.Gpu < 0.03f) names.Add("GPU");
-            return string.Format(CultureInfo.InvariantCulture, "iR spare FG {0:0}% GPU {1:0}%\niR highest {2} {3:0}%",
-                (1 - value.Foreground) * 100, (1 - value.Gpu) * 100, string.Join("/", names), highest * 100);
+            double width = _panel.WidthMeters;
+            double height = _panel.HeightMeters;
+            return double.IsFinite(width) && double.IsFinite(height) && width > 0 && height > 0
+                ? width / height : 1;
         }
 
-        private Bitmap DrawPanel(MicrophoneState state, (float IntervalMs, float LayerMs)? timing, IRacingPerformanceMonitor.Sample? performance)
+        internal static RectangleF GetContentBounds(double panelAspect, bool showHeadroom)
         {
-            var indicator = DrawIndicator(state);
-            if (!_showFrameTiming) return indicator;
-            using (indicator)
+            const float textureWidth = 768;
+            const float textureHeight = 256;
+            var contentAspect = showHeadroom ? 3.0 : 1.0;
+            var pixelAspect = contentAspect * textureWidth / (textureHeight * panelAspect);
+            var width = (float)Math.Min(textureWidth, textureHeight * pixelAspect);
+            var height = (float)Math.Min(textureHeight, textureWidth / pixelAspect);
+            return new RectangleF((textureWidth - width) / 2, (textureHeight - height) / 2, width, height);
+        }
+
+        internal static Color HeadroomColor(float? usage)
+        {
+            if (!usage.HasValue) return Color.FromArgb(180, 180, 180);
+            var percent = Math.Round((1.0 - usage.Value) * 100, MidpointRounding.AwayFromZero);
+            return percent >= 20 ? Color.FromArgb(85, 230, 150)
+                : percent >= 10 ? Color.FromArgb(255, 190, 65)
+                : Color.FromArgb(255, 85, 85);
+        }
+
+        private Bitmap DrawPanel(MicrophoneState state, (float CpuMs, float GpuMs, float BudgetMs)? performance, double panelAspect)
+        {
+            var bitmap = new Bitmap(768, 256, PixelFormat.Format32bppPArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.Clear(Color.Transparent);
+            var bounds = GetContentBounds(panelAspect, _showHeadroom);
+            graphics.TranslateTransform(bounds.X, bounds.Y);
+            graphics.ScaleTransform(bounds.Width / (_showHeadroom ? 768 : 256), bounds.Height / 256);
+            using var indicator = DrawIndicator(state);
+            graphics.DrawImage(indicator, 0, 0, 256, 256);
+            if (_showHeadroom)
             {
-                var bitmap = new Bitmap(768, 256, PixelFormat.Format32bppPArgb);
-                using var graphics = Graphics.FromImage(bitmap);
-                graphics.Clear(Color.Transparent);
-                graphics.DrawImage(indicator, 0, 0, 256, 256);
                 graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                using var font = new Font("Consolas", 21, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var foreground = new SolidBrush(Color.White);
+                using var font = new Font("Consolas", 36, FontStyle.Bold, GraphicsUnit.Pixel);
                 using var shadow = new SolidBrush(Color.FromArgb(220, 0, 0, 0));
-                var text = timing is { } value
-                    ? string.Format(CultureInfo.InvariantCulture, "XR gap {0:0.0} ms  {1:0}/s\nHUD time {2:0.00} ms", value.IntervalMs, 1000 / value.IntervalMs, value.LayerMs)
-                    : "XR gap -- ms  --/s\nHUD time -- ms";
-                text += "\n" + FormatPerformance(performance);
-                graphics.DrawString(text, font, shadow, 265, 50);
-                graphics.DrawString(text, font, foreground, 263, 48);
-                return bitmap;
+                DrawHeadroom(graphics, font, shadow, "CPU", Usage(performance?.CpuMs, performance?.BudgetMs), 48);
+                DrawHeadroom(graphics, font, shadow, "GPU", Usage(performance?.GpuMs, performance?.BudgetMs), 135);
             }
+            return bitmap;
+        }
+
+        internal static float? Usage(float? timeMs, float? budgetMs) =>
+            timeMs is >= 0 && budgetMs is > 0 && float.IsFinite(timeMs.Value) && float.IsFinite(budgetMs.Value)
+                ? timeMs.Value / budgetMs.Value : null;
+
+        private static void DrawHeadroom(Graphics graphics, Font font, Brush shadow, string label, float? usage, float y)
+        {
+            var percent = usage.HasValue ? Math.Round((1.0 - usage.Value) * 100, MidpointRounding.AwayFromZero) : 0;
+            var number = !usage.HasValue ? "--" : percent < -999 ? "<-999%" : percent.ToString("0", CultureInfo.InvariantCulture) + "%";
+            var text = $"{label} FREE {number}";
+            using var foreground = new SolidBrush(HeadroomColor(usage));
+            graphics.DrawString(text, font, shadow, 267, y + 2);
+            graphics.DrawString(text, font, foreground, 264, y);
         }
 
         private static Bitmap DrawIndicator(MicrophoneState state)
@@ -166,7 +198,6 @@ namespace Donutz_VR_HUD.Sources
             _timer.Stop();
             _timer.Tick -= OnTick;
             _image.FrameArrived -= ForwardFrame;
-            _performance.Dispose();
             _image.Dispose();
         }
     }

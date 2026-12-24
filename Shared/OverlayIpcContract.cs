@@ -74,6 +74,9 @@ namespace Donutz_VR_HUD.Shared
         /// <summary>Client -> server: request latest frame timing snapshot.</summary>
         RequestFrameTiming = 13,
 
+        /// <summary>Client -> server: request measured CPU/GPU timings and runtime frame period.</summary>
+        RequestPerformance = 14,
+
         /// <summary>
         /// Server -> client: a VR controller grab ended, reporting the
         /// panel's final position/rotation so the app can update its
@@ -99,6 +102,9 @@ namespace Donutz_VR_HUD.Shared
 
         /// <summary>Server -> client: two float32 values, submission interval and HUD layer elapsed time in milliseconds; zero interval means unavailable.</summary>
         FrameTiming = 103,
+
+        /// <summary>Server -> client: CPU, GPU and predicted frame period in ms; negative timings are unavailable.</summary>
+        Performance = 104,
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

@@ -62,6 +62,9 @@ namespace
 	std::mutex g_timingMutex;
 	IpcServer::FrameTimingPayload g_frameTiming{};
 	std::chrono::steady_clock::time_point g_timingUpdated{};
+	IpcServer::PerformancePayload g_performance{};
+	std::chrono::steady_clock::time_point g_performanceUpdated{};
+	std::atomic<ULONGLONG> g_performanceRequested{};
 
 	// Outgoing (server -> client) message queue, drained by ServerLoop's
 	// per-connection loop right after each read attempt. A dedicated write
@@ -353,6 +356,20 @@ namespace
 			}
 			else Logging::Log("IpcServer: invalid frame timing request.");
 			break;
+		case IpcServer::MessageType::RequestPerformance:
+			if (payload.empty())
+			{
+				g_performanceRequested.store(GetTickCount64());
+				IpcServer::PerformancePayload sample{};
+				{
+					std::lock_guard<std::mutex> lock(g_timingMutex);
+					if (std::chrono::steady_clock::now() - g_performanceUpdated < std::chrono::seconds(2)) sample = g_performance;
+				}
+				if (!WriteMessage(IpcServer::MessageType::Performance, &sample, sizeof(sample)))
+					Logging::Log("IpcServer: failed to send performance response.");
+			}
+			else Logging::Log("IpcServer: invalid performance request.");
+			break;
 		case IpcServer::MessageType::SetEditModeActive:
 			if (payload.size() >= sizeof(IpcServer::SetEditModeActivePayload))
 			{
@@ -436,6 +453,20 @@ namespace
 
 namespace IpcServer
 {
+	bool IsPerformanceRequested()
+	{
+		const auto last = g_performanceRequested.load();
+		return last != 0 && GetTickCount64() - last < 2000;
+	}
+
+	void PublishPerformance(const PerformancePayload& payload)
+	{
+		std::unique_lock<std::mutex> lock(g_timingMutex, std::try_to_lock);
+		if (!lock.owns_lock()) return;
+		g_performance = payload;
+		g_performanceUpdated = std::chrono::steady_clock::now();
+	}
+
 	void PublishFrameTiming(float submissionIntervalMs, float layerElapsedMs)
 	{
 		std::unique_lock<std::mutex> lock(g_timingMutex, std::try_to_lock);

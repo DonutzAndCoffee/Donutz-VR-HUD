@@ -70,7 +70,7 @@ namespace Donutz_VR_HUD.Sources
                     image.Start(panel.ImagePath);
                     break;
                 case PanelSourceType.System:
-                    var system = new SystemOverlaySource(panel.SystemShowFrameTiming, client);
+                    var system = new SystemOverlaySource(panel, client);
                     Subscribe(system);
                     system.Start();
                     break;

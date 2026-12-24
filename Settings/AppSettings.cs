@@ -358,9 +358,13 @@ namespace Donutz_VR_HUD.Settings
         public string? SimHubDirectory { get; set; }
 
         public bool SpotterEnabled { get; set; }
-        public string SpotterColor { get; set; } = "#FFAA33";
+        public string SpotterColor { get; set; } = "#808080";
         public double SpotterOpacity { get; set; } = 0.35;
         public double SpotterWidth { get; set; } = 0.55;
+        public bool SpotterFlickerEnabled { get; set; } = true;
+        public double SpotterFlickerStrength { get; set; } = 1.0;
+        public bool SpotterFlickerFullRange { get; set; }
+        public double SpotterFlickerSpeed { get; set; } = 0.8;
 
         /// <summary>
         /// Legacy UI language setting ("de" or "en") kept only for backward

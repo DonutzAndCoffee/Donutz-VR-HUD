@@ -91,6 +91,7 @@
 	<ClInclude Include="HousingRenderer.h" />
 	<ClInclude Include="LightProbe.h" />
 	<ClInclude Include="ContentBounds.h" />
+	<ClInclude Include="FrameMetrics.h" />
   </ItemGroup>
   <ItemGroup>
 	<ClCompile Include="ApiLayerInterface.cpp" />
@@ -102,6 +103,7 @@
 	<ClCompile Include="HousingRenderer.cpp" />
 	<ClCompile Include="LightProbe.cpp" />
 	<ClCompile Include="ContentBounds.cpp" />
+	<ClCompile Include="FrameMetrics.cpp" />
   </ItemGroup>
   <ItemGroup>
 	<None Include="DonutzVrHudLayer.def" />

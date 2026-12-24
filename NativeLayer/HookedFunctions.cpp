@@ -6,6 +6,7 @@
 #include "HousingRenderer.h"
 #include "ContentBounds.h"
 #include "LightProbe.h"
+#include "FrameMetrics.h"
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -36,6 +37,8 @@ namespace
         PFN_xrCreateSession xrCreateSession = nullptr;
         PFN_xrDestroySession xrDestroySession = nullptr;
         PFN_xrGetSystemProperties xrGetSystemProperties = nullptr;
+        PFN_xrWaitFrame xrWaitFrame = nullptr;
+        PFN_xrBeginFrame xrBeginFrame = nullptr;
         PFN_xrEndFrame xrEndFrame = nullptr;
         PFN_xrCreateSwapchain xrCreateSwapchain = nullptr;
         PFN_xrDestroySwapchain xrDestroySwapchain = nullptr;
@@ -108,6 +111,7 @@ namespace
     };
     constexpr double kPerfLogIntervalSeconds = 10.0;
     PerfWindow g_perf;
+    FrameMetrics::Collector g_frameMetrics;
 
     int64_t PerfTicks()
     {
@@ -1905,6 +1909,7 @@ namespace
             if (session == g_appSession)
             {
                 g_appSession = XR_NULL_HANDLE;
+                g_frameMetrics.Reset();
                 g_d3dDevice = nullptr;
                 g_d3dContext = nullptr;
                 viewSpaceToDestroy = g_viewSpace;
@@ -1958,8 +1963,41 @@ namespace
         return next(session);
     }
 
+    XRAPI_ATTR XrResult XRAPI_CALL Hook_xrWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state)
+    {
+        PFN_xrWaitFrame next;
+        bool target;
+        { std::lock_guard lock(g_mutex); next = g_next.xrWaitFrame; target = session == g_appSession; }
+        if (target) g_frameMetrics.BeforeWait();
+        const XrResult result = next(session, info, state);
+        const bool valid = XR_SUCCEEDED(result) && state != nullptr;
+        if (target) g_frameMetrics.AfterWait(valid,
+            valid && state->shouldRender != XR_FALSE, valid ? state->predictedDisplayPeriod / 1000000.0 : 0);
+        return result;
+    }
+
+    XRAPI_ATTR XrResult XRAPI_CALL Hook_xrBeginFrame(XrSession session, const XrFrameBeginInfo* info)
+    {
+        PFN_xrBeginFrame next;
+        bool target;
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        { std::lock_guard lock(g_mutex); next = g_next.xrBeginFrame; target = session == g_appSession; device = g_d3dDevice; context = g_d3dContext; }
+        const XrResult result = next(session, info);
+        if (target && XR_SUCCEEDED(result)) g_frameMetrics.Begin(IpcServer::IsPerformanceRequested() ? device.Get() : nullptr, context.Get());
+        return result;
+    }
+
     XRAPI_ATTR XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo)
     {
+        bool target;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> metricsContext;
+        { std::lock_guard lock(g_mutex); target = session == g_appSession; metricsContext = g_d3dContext; }
+        if (target)
+        {
+            auto sample = g_frameMetrics.End(metricsContext.Get());
+            if (IpcServer::IsPerformanceRequested()) IpcServer::PublishPerformance(sample);
+        }
         PFN_xrEndFrame next;
         PFN_xrAcquireSwapchainImage acquireImage;
         PFN_xrWaitSwapchainImage waitImage;
@@ -3456,6 +3494,8 @@ namespace HookedFunctions
         nextGetInstanceProcAddr(instance, "xrCreateSession", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrCreateSession));
         nextGetInstanceProcAddr(instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrDestroySession));
         nextGetInstanceProcAddr(instance, "xrGetSystemProperties", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrGetSystemProperties));
+        nextGetInstanceProcAddr(instance, "xrWaitFrame", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrWaitFrame));
+        nextGetInstanceProcAddr(instance, "xrBeginFrame", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrBeginFrame));
         nextGetInstanceProcAddr(instance, "xrEndFrame", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrEndFrame));
         nextGetInstanceProcAddr(instance, "xrCreateSwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrCreateSwapchain));
         nextGetInstanceProcAddr(instance, "xrDestroySwapchain", reinterpret_cast<PFN_xrVoidFunction*>(&g_next.xrDestroySwapchain));
@@ -3491,6 +3531,16 @@ namespace HookedFunctions
         if (std::strcmp(name, "xrDestroySession") == 0)
         {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroySession);
+            return true;
+        }
+        if (std::strcmp(name, "xrWaitFrame") == 0)
+        {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrWaitFrame);
+            return true;
+        }
+        if (std::strcmp(name, "xrBeginFrame") == 0)
+        {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrBeginFrame);
             return true;
         }
         if (std::strcmp(name, "xrEndFrame") == 0)

@@ -649,7 +649,11 @@ namespace Donutz_VR_HUD
                 SpotterEnabled = SpotterEnabledCheckBox.IsChecked == true,
                 SpotterColor = _spotterColor,
                 SpotterOpacity = SpotterOpacitySlider.Value,
-                SpotterWidth = SpotterWidthSlider.Value
+                SpotterWidth = SpotterWidthSlider.Value,
+                SpotterFlickerEnabled = SpotterFlickerCheckBox.IsChecked == true,
+                SpotterFlickerStrength = SpotterFlickerStrengthSlider.Value,
+                SpotterFlickerFullRange = true,
+                SpotterFlickerSpeed = SpotterFlickerSpeedSlider.Value
             };
 
             settings.ResetBindings = _resetButtonBinding.Bindings
@@ -2386,7 +2390,7 @@ namespace Donutz_VR_HUD
             }
             else if (panel.SourceType == PanelSourceType.System)
             {
-                var systemSource = new SystemOverlaySource(panel.SystemShowFrameTiming, () => _ipcClient);
+                var systemSource = new SystemOverlaySource(panel, () => _ipcClient);
                 systemSource.FrameArrived += (sharedHandleName, width, height) => _ipcClient?.UpdateFrame(panel.Id, sharedHandleName, width, height);
                 try
                 {

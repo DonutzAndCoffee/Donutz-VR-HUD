@@ -6,7 +6,9 @@ namespace Donutz_VR_HUD.Sources
 {
     internal sealed class SpotterOverlaySource : IDisposable
     {
-        private const int Width = 768;
+        internal const float PanelWidthMeters = 16f;
+        private const float GradientReferenceWidthMeters = 12f;
+        private const int Width = 1024;
         private const int Height = 512;
         private readonly ImageOverlaySource _image = new();
 
@@ -20,18 +22,28 @@ namespace Donutz_VR_HUD.Sources
             _image.Start(bitmap);
         }
 
-        public void Update(bool left, bool right, Color color, double opacity, double width)
+        public void Update(bool left, bool right, Color color, double opacity, double width,
+            bool flickerEnabled = false, double flickerStrength = 1.0, double elapsedSeconds = 0, double flickerSpeed = 0.8)
         {
-            using var bitmap = Draw(left, right, color, opacity, width);
+            using var bitmap = Draw(left, right, color, opacity, width, flickerEnabled, flickerStrength, elapsedSeconds, flickerSpeed);
             _image.Update(bitmap);
         }
 
         private void ForwardFrame(string handle, int width, int height) => FrameArrived?.Invoke(handle, width, height);
 
-        internal static Bitmap Draw(bool left, bool right, Color color, double opacity, double width)
+        internal static Bitmap Draw(bool left, bool right, Color color, double opacity, double width,
+            bool flickerEnabled = false, double flickerStrength = 1.0, double elapsedSeconds = 0, double flickerSpeed = 0.8)
         {
             opacity = double.IsFinite(opacity) ? Math.Clamp(opacity, 0, 1) : 0.35;
             width = double.IsFinite(width) ? Math.Clamp(width, 0.25, 0.8) : 0.55;
+            flickerStrength = double.IsFinite(flickerStrength) ? Math.Clamp(flickerStrength, 0.05, 1.00) : 1.0;
+            elapsedSeconds = double.IsFinite(elapsedSeconds) ? elapsedSeconds : 0;
+            flickerSpeed = double.IsFinite(flickerSpeed) ? Math.Clamp(flickerSpeed, 0.20, 3.00) : 0.8;
+
+            var phase = (elapsedSeconds * flickerSpeed % 1.0 + 1.0) % 1.0;
+            var pulse = phase < 0.35 ? 1.0 : phase < 0.50 ? (0.50 - phase) / 0.15
+                : phase < 0.85 ? 0.0 : (phase - 0.85) / 0.15;
+            var flicker = flickerEnabled ? 1.0 - flickerStrength * (1.0 - pulse) : 1.0;
             var pixels = new byte[Width * Height * 4];
             for (int y = 0; y < Height; y++)
             {
@@ -42,9 +54,10 @@ namespace Donutz_VR_HUD.Sources
                 {
                     double horizontal = 2.0 * x / (Width - 1) - 1;
                     if (horizontal < 0 ? !left : !right) continue;
-                    double fade = Math.Clamp((Math.Abs(horizontal) - (1 - width)) / width, 0, 1);
+                    double referenceHorizontal = Math.Abs(horizontal) * PanelWidthMeters / GradientReferenceWidthMeters;
+                    double fade = Math.Clamp((referenceHorizontal - (1 - width)) / width, 0, 1);
                     fade = fade * fade * (3 - 2 * fade);
-                    int alpha = (int)Math.Round(255 * opacity * fade * vertical);
+                    int alpha = (int)Math.Round(255 * opacity * fade * vertical * flicker);
                     int index = (y * Width + x) * 4;
                     pixels[index] = (byte)((color.B * alpha + 127) / 255);
                     pixels[index + 1] = (byte)((color.G * alpha + 127) / 255);

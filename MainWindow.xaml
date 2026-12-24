@@ -167,6 +167,17 @@
                             <Slider x:Name="SpotterOpacitySlider" Minimum="0.05" Maximum="0.8" Value="0.35" ValueChanged="SpotterSettings_Changed"/>
                             <TextBlock Text="Gradient width"/>
                             <Slider x:Name="SpotterWidthSlider" Minimum="0.25" Maximum="0.8" Value="0.55" ValueChanged="SpotterSettings_Changed"/>
+                            <CheckBox x:Name="SpotterFlickerCheckBox" Content="Blink warning" IsChecked="True" Checked="SpotterSettings_Changed" Unchecked="SpotterSettings_Changed" Margin="0,4,0,0"/>
+                            <TextBlock Text="Flicker strength (100% = fully off between flashes)"/>
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Width="48" TextAlignment="Right" Text="{Binding ElementName=SpotterFlickerStrengthSlider, Path=Value, StringFormat={}{0:P0}}"/>
+                                <Slider x:Name="SpotterFlickerStrengthSlider" Minimum="0.05" Maximum="1.00" Value="1.00" ValueChanged="SpotterSettings_Changed" IsEnabled="{Binding ElementName=SpotterFlickerCheckBox, Path=IsChecked}"/>
+                            </DockPanel>
+                            <TextBlock Text="Flicker speed (flashes per second)"/>
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Width="48" TextAlignment="Right" Text="{Binding ElementName=SpotterFlickerSpeedSlider, Path=Value, StringFormat={}{0:F1} Hz}"/>
+                                <Slider x:Name="SpotterFlickerSpeedSlider" Minimum="0.20" Maximum="3.00" Value="0.80" ValueChanged="SpotterSettings_Changed" IsEnabled="{Binding ElementName=SpotterFlickerCheckBox, Path=IsChecked}"/>
+                            </DockPanel>
                             <CheckBox x:Name="SpotterPreviewCheckBox" Content="Preview both sides in VR" Checked="SpotterSettings_Changed" Unchecked="SpotterSettings_Changed" Margin="0,4,0,0"/>
                             <TextBlock x:Name="SpotterStatusText" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         </StackPanel>

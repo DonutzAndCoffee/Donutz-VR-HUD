@@ -93,6 +93,19 @@ namespace Donutz_VR_HUD.OpenXR
         private CancellationTokenSource? _readCts;
         private readonly object _timingLock = new();
         private (float IntervalMs, float LayerMs, long Timestamp) _frameTiming;
+        private (float CpuMs, float GpuMs, float BudgetMs, long Timestamp) _performance;
+
+        internal (float CpuMs, float GpuMs, float BudgetMs)? LatestPerformance
+        {
+            get
+            {
+                lock (_timingLock)
+                    return IsConnected && _performance.Timestamp != 0 && Stopwatch.GetElapsedTime(_performance.Timestamp) < TimeSpan.FromSeconds(2)
+                        ? (_performance.CpuMs, _performance.GpuMs, _performance.BudgetMs) : null;
+            }
+        }
+
+        internal void RequestPerformance() => Send(OverlayIpcMessageType.RequestPerformance, Array.Empty<byte>());
 
         internal (float IntervalMs, float LayerMs)? LatestFrameTiming
         {
@@ -282,6 +295,18 @@ namespace Donutz_VR_HUD.OpenXR
                         var message = BytesToStruct<ControllerGrabStartedMessage>(payload);
                         ControllerGrabStarted?.Invoke(message.PanelId);
                     }
+                    break;
+                case OverlayIpcMessageType.Performance:
+                    if (payload.Length == 12)
+                    {
+                        var cpu = BitConverter.ToSingle(payload, 0);
+                        var gpu = BitConverter.ToSingle(payload, 4);
+                        var budget = BitConverter.ToSingle(payload, 8);
+                        lock (_timingLock)
+                            _performance = float.IsFinite(cpu) && float.IsFinite(gpu) && float.IsFinite(budget) && budget > 0
+                                ? (cpu, gpu, budget, Stopwatch.GetTimestamp()) : default;
+                    }
+                    else AppendAppLogEntry($"Invalid performance response length: {payload.Length}.");
                     break;
                 case OverlayIpcMessageType.FrameTiming:
                     if (payload.Length == 8)
